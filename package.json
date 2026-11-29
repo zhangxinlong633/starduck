@@ -1,32 +1,27 @@
 {
   "name": "stardust",
+  "version": "0.1.0",
   "private": true,
-  "type": "module",
   "description": "星际尘埃 — 把任务调度放在 s3dfs 上，每个任务 fork 一个进程",
   "engines": {
-    "node": ">=22"
+    "node": ">=26.0.0",
+    "pnpm": ">=9.0.0",
+    "bun": ">=1.4.0"
   },
+  "packageManager": "pnpm@9.15.0",
   "scripts": {
-    "dev": "tsx src/cli.ts dev",
-    "api": "tsx src/cli.ts api",
-    "worker": "tsx src/cli.ts worker",
-    "submit": "tsx src/cli.ts submit",
-    "mcp": "tsx src/cli.ts mcp",
-    "test": "vitest run",
-    "typecheck": "tsc --noEmit",
-    "smoke:s3dfs": "bash scripts/smoke-s3dfs.sh",
+    "dev": "bun scripts/dev.mjs",
+    "api": "pnpm --filter @stardust/api build && pnpm --filter @stardust/api start",
+    "worker": "bun apps/worker/src/main.ts",
+    "mcp": "bun apps/mcp/src/main.ts",
+    "submit": "bun scripts/submit.mjs",
+    "web": "pnpm --filter @stardust/web dev",
+    "build": "pnpm --filter @stardust/web build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "bun test packages/core/test apps/api/test",
     "pack:neo": "sh scripts/pack-neo.sh"
   },
-  "dependencies": {
-    "@hono/node-server": "^1.13.8",
-    "@modelcontextprotocol/sdk": "1.32.2",
-    "hono": "^4.6.14",
-    "zod": "4.1.12"
-  },
   "devDependencies": {
-    "@types/node": "^22.10.2",
-    "tsx": "^4.19.2",
-    "typescript": "^5.7.2",
-    "vitest": "^2.1.8"
+    "typescript": "7.0.2"
   }
 }

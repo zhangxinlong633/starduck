@@ -1,0 +1,99 @@
+:root {
+  color-scheme: dark;
+  --bg: #070b14;
+  --side: #0a1220;
+  --panel: #0e1728;
+  --ink: #e7eef8;
+  --muted: #8ea0b8;
+  --line: #1e3148;
+  --accent: #3ec6e0;
+  --accent-ink: #041018;
+  --nav: #132033;
+  --field: #09111c;
+  --ok: #3ddea6;
+  --bad: #ff6d8d;
+  --run: #4db4ff;
+  --wait: #9aa8ff;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  background:
+    radial-gradient(900px 420px at 0% -10%, rgba(62, 198, 224, 0.08), transparent 55%),
+    var(--bg);
+  color: var(--ink);
+  font-family: "Noto Sans SC", "IBM Plex Sans", "PingFang SC", sans-serif;
+}
+.app { display: grid; grid-template-columns: 232px 1fr; min-height: 100vh; }
+aside {
+  background: var(--side);
+  border-right: 1px solid var(--line);
+  padding: 18px 14px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+}
+.logo { width: 100%; border-radius: 12px; display: block; margin-bottom: 12px; border: 1px solid var(--line); }
+.brand { font-family: "IBM Plex Sans", "Noto Sans SC", sans-serif; font-size: 22px; font-weight: 600; letter-spacing: 0.14em; margin: 0 8px 4px; }
+.brand-note { color: var(--muted); font-size: 12px; margin: 0 8px 18px; line-height: 1.5; }
+nav { display: flex; flex-direction: column; gap: 4px; }
+nav button {
+  text-align: left;
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  box-shadow: none;
+  padding: 8px 10px;
+  border-radius: 8px;
+}
+nav button.active, nav button:hover { background: var(--nav); color: var(--ink); }
+main { padding: 22px 24px 48px; min-width: 0; }
+header.top { display: flex; justify-content: space-between; gap: 12px; align-items: end; margin-bottom: 16px; }
+h2 { margin: 0; font-size: 22px; font-weight: 500; }
+.meta { color: var(--muted); font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 12px; text-align: right; }
+.cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 16px; }
+.card, .panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px;
+}
+.card .n { font-family: "IBM Plex Mono", monospace; font-size: 28px; }
+.card .l { color: var(--muted); font-size: 12px; }
+.ok { color: var(--ok); } .bad { color: var(--bad); } .run { color: var(--run); } .wait { color: var(--wait); }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 500; font-size: 12px; }
+button, .linkish {
+  background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 8px;
+  padding: 8px 12px; font: inherit; cursor: pointer;
+  box-shadow: 0 0 0 1px rgba(62, 198, 224, 0.35);
+}
+button.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); box-shadow: none; }
+button:disabled { opacity: 0.5; }
+label { display: block; color: var(--muted); font-size: 12px; margin: 10px 0 4px; }
+input, textarea, select {
+  width: 100%; background: var(--field); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 8px; padding: 8px; font: inherit;
+}
+textarea { min-height: 96px; font-family: "IBM Plex Mono", monospace; font-size: 13px; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.split { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+pre {
+  white-space: pre-wrap; word-break: break-word; background: var(--field); border: 1px solid var(--line);
+  border-radius: 8px; padding: 10px; font-family: "IBM Plex Mono", monospace; font-size: 12px;
+  max-height: 360px; overflow: auto;
+}
+.muted { color: var(--muted); }
+.err { color: var(--bad); }
+a.jump, button.jump { color: var(--accent); cursor: pointer; text-decoration: none; font-family: "IBM Plex Mono", monospace; background: none; border: 0; box-shadow: none; padding: 0; }
+.tabs { display: flex; gap: 8px; margin-bottom: 8px; }
+@media (max-width: 900px) {
+  .app { grid-template-columns: 1fr; }
+  aside { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+  nav { flex-direction: row; overflow-x: auto; }
+  .cards, .split { grid-template-columns: 1fr 1fr; }
+  .meta { text-align: left; }
+  .logo { max-width: 220px; }
+}

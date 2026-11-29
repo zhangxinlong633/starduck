@@ -1,5 +1,8 @@
 node_modules
-.microvm
+**/node_modules
+**/.next
+**/dist
 .git
-var
-*.log
+.env
+examples/neo/bundle.tgz
+examples/neo/src

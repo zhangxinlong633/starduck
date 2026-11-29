@@ -1,4 +1,5 @@
 # 只跑星际尘埃。s3dfs 用宿主机上已经起来的 API，默认 :9000。
+# 宿主机没有 s3dfs 时，容器里会起同协议的临时 API，控制台仍可打开。
 services:
   stardust:
     build: .
@@ -11,3 +12,5 @@ services:
       S3DFS_ACCESS_KEY: ${S3DFS_ACCESS_KEY:-}
       S3DFS_SECRET_KEY: ${S3DFS_SECRET_KEY:-}
       STARDUST_BUCKET: ${STARDUST_BUCKET:-stardust}
+      STARDUST_TOKEN: ${STARDUST_TOKEN:-}
+      STARDUST_PUBLIC_URL: http://127.0.0.1:9741

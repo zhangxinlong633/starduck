@@ -1,0 +1,30 @@
+{
+  "name": "@stardust/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun scripts/dev.mjs",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "bun dist/main.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@nestjs/common": "12.6.3",
+    "@nestjs/core": "12.6.3",
+    "@nestjs/platform-express": "12.6.3",
+    "express": "5.3.0",
+    "@stardust/core": "workspace:*",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2"
+  },
+  "devDependencies": {
+    "@types/express": "5.0.6",
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  },
+  "engines": {
+    "node": ">=26.0.0",
+    "bun": ">=1.4.0"
+  }
+}

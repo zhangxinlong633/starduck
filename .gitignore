@@ -1,8 +1,12 @@
 node_modules
 dist
+.next
+out
+build
 .env
 var
 *.log
 .DS_Store
+*.tsbuildinfo
 examples/neo/bundle.tgz
 examples/neo/src
