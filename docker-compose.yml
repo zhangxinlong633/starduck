@@ -1,0 +1,13 @@
+# 只跑星际尘埃。s3dfs 用宿主机上已经起来的 API，默认 :9000。
+services:
+  stardust:
+    build: .
+    ports:
+      - "9741:9741"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      S3DFS_API_URL: http://host.docker.internal:9000
+      S3DFS_ACCESS_KEY: ${S3DFS_ACCESS_KEY:-}
+      S3DFS_SECRET_KEY: ${S3DFS_SECRET_KEY:-}
+      STARDUST_BUCKET: ${STARDUST_BUCKET:-stardust}

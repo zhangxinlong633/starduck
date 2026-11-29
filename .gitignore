@@ -1,0 +1,8 @@
+node_modules
+dist
+.env
+var
+*.log
+.DS_Store
+examples/neo/bundle.tgz
+examples/neo/src

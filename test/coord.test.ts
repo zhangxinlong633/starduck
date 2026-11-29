@@ -1,0 +1,112 @@
+import { describe, expect, it } from "vitest";
+import { JobStore } from "../src/coord/store.js";
+import { LeaseLost } from "../src/errors.js";
+import type { SubmitInput } from "../src/model.js";
+import { MemoryObjectStore } from "../src/s3/store.js";
+
+function input(over: Partial<SubmitInput> = {}): SubmitInput {
+  return {
+    idempotencyKey: "build-1",
+    shell: "echo hi",
+    command: null,
+    program: null,
+    args: [],
+    llm: null,
+    env: {},
+    timeoutSec: 30,
+    maxAttempts: 3,
+    visibilityTimeoutSec: 30,
+    payloadText: "payload",
+    ...over,
+  };
+}
+
+async function setup(retryDelayMs: (attempt: number) => number = () => 0) {
+  let now = 1_700_000_000_000;
+  const objects = new MemoryObjectStore();
+  const jobs = new JobStore({ objects, bucket: "stardust", clock: () => now, retryDelayMs });
+  await jobs.open();
+  return {
+    jobs,
+    objects,
+    advance(ms: number) {
+      now += ms;
+    },
+  };
+}
+
+describe("协调", () => {
+  it("提交后可以领走，第二次在租约内领不到", async () => {
+    const { jobs } = await setup();
+    const created = await jobs.submit(input());
+    expect(created.created).toBe(true);
+    expect(created.job.status).toBe("queued");
+    const payload = await jobs.readText(created.job.payloadKey ?? "");
+    expect(payload).toBe("payload");
+
+    const first = await jobs.claim("worker-a");
+    expect(first?.job.id).toBe(created.job.id);
+    expect(first?.job.attempt).toBe(1);
+    expect(first?.job.lease?.owner).toBe("worker-a");
+    expect(await jobs.claim("worker-b")).toBeNull();
+  });
+
+  it("相同幂等键只产生一个任务", async () => {
+    const { jobs } = await setup();
+    const [a, b] = await Promise.all([jobs.submit(input()), jobs.submit(input())]);
+    expect(a.job.id).toBe(b.job.id);
+    expect([a.created, b.created].filter(Boolean)).toHaveLength(1);
+    const listed = await jobs.list();
+    expect(listed).toHaveLength(1);
+  });
+
+  it("租约到期后别的 worker 可以再领，旧令牌不能完成", async () => {
+    const { jobs, advance } = await setup();
+    const created = await jobs.submit(input({ visibilityTimeoutSec: 5, maxAttempts: 3 }));
+    const first = await jobs.claim("worker-a");
+    expect(first).not.toBeNull();
+    advance(5_001);
+    const second = await jobs.claim("worker-b");
+    expect(second?.job.attempt).toBe(2);
+    expect(second?.job.lease?.owner).toBe("worker-b");
+    await expect(jobs.succeed(created.job.id, first!.token, { exitCode: 0, isolation: "process" })).rejects.toBeInstanceOf(LeaseLost);
+    await expect(jobs.heartbeat(created.job.id, first!.token)).rejects.toBeInstanceOf(LeaseLost);
+    const done = await jobs.succeed(created.job.id, second!.token, { exitCode: 0, isolation: "process" });
+    expect(done.status).toBe("succeeded");
+    expect(await jobs.claim("worker-c")).toBeNull();
+  });
+
+  it("失败会按次数重试，用尽后标记 failed", async () => {
+    const { jobs } = await setup();
+    const created = await jobs.submit(input({ maxAttempts: 2 }));
+    const first = await jobs.claim("worker-a");
+    const retried = await jobs.fail(created.job.id, first!.token, { exitCode: 1, isolation: "process", error: "退出码 1" });
+    expect(retried.status).toBe("queued");
+    expect(retried.attempt).toBe(1);
+    const second = await jobs.claim("worker-b");
+    expect(second?.job.attempt).toBe(2);
+    const dead = await jobs.fail(created.job.id, second!.token, { exitCode: 1, isolation: "process", error: "还是失败" });
+    expect(dead.status).toBe("failed");
+    expect(dead.lastError).toBe("还是失败");
+    expect(await jobs.claim("worker-c")).toBeNull();
+  });
+
+  it("取消后不能再领", async () => {
+    const { jobs } = await setup();
+    const created = await jobs.submit(input());
+    const cancelled = await jobs.cancel(created.job.id);
+    expect(cancelled.status).toBe("cancelled");
+    expect(await jobs.claim("worker-a")).toBeNull();
+  });
+
+  it("心跳会把可见性超时往后推", async () => {
+    const { jobs, advance } = await setup();
+    await jobs.submit(input({ visibilityTimeoutSec: 10 }));
+    const lease = await jobs.claim("worker-a");
+    const firstExpiry = lease!.job.lease!.expiresAt;
+    advance(9_000);
+    const beat = await jobs.heartbeat(lease!.job.id, lease!.token);
+    expect(Date.parse(beat.lease!.expiresAt)).toBeGreaterThan(Date.parse(firstExpiry));
+    expect(await jobs.claim("worker-b")).toBeNull();
+  });
+});

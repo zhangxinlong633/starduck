@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>星际尘埃</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@500;600&family=Noto+Sans+SC:wght@400;500&display=swap" rel="stylesheet" />
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #070b14;
+        --side: #0a1220;
+        --panel: #0e1728;
+        --ink: #e7eef8;
+        --muted: #8ea0b8;
+        --line: #1e3148;
+        --accent: #3ec6e0;
+        --accent-ink: #041018;
+        --nav: #132033;
+        --field: #09111c;
+        --ok: #3ddea6;
+        --bad: #ff6d8d;
+        --run: #4db4ff;
+        --wait: #9aa8ff;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background:
+          radial-gradient(900px 420px at 0% -10%, rgba(62, 198, 224, 0.08), transparent 55%),
+          var(--bg);
+        color: var(--ink);
+        font-family: "Noto Sans SC", "IBM Plex Sans", "PingFang SC", sans-serif;
+      }
+      .app { display: grid; grid-template-columns: 212px 1fr; min-height: 100vh; }
+      aside {
+        background: var(--side);
+        border-right: 1px solid var(--line);
+        padding: 22px 14px;
+        position: sticky;
+        top: 0;
+        height: 100vh;
+      }
+      .brand { font-family: "IBM Plex Sans", "Noto Sans SC", sans-serif; font-size: 22px; font-weight: 600; letter-spacing: 0.14em; margin: 0 8px 4px; }
+      .brand-note { color: var(--muted); font-size: 12px; margin: 0 8px 18px; line-height: 1.5; }
+      nav { display: flex; flex-direction: column; gap: 4px; }
+      nav a {
+        color: var(--muted);
+        text-decoration: none;
+        padding: 8px 10px;
+        border-radius: 8px;
+      }
+      nav a.active, nav a:hover { background: var(--nav); color: var(--ink); }
+      main { padding: 22px 24px 48px; min-width: 0; }
+      header.top { display: flex; justify-content: space-between; gap: 12px; align-items: end; margin-bottom: 16px; }
+      h2 { margin: 0; font-size: 22px; font-weight: 500; }
+      .meta { color: var(--muted); font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 12px; text-align: right; }
+      .cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 16px; }
+      .card, .panel {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 14px;
+      }
+      .card .n { font-family: "IBM Plex Mono", monospace; font-size: 28px; }
+      .card .l { color: var(--muted); font-size: 12px; }
+      .ok { color: var(--ok); } .bad { color: var(--bad); } .run { color: var(--run); } .wait { color: var(--wait); }
+      table { width: 100%; border-collapse: collapse; font-size: 14px; }
+      th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+      th { color: var(--muted); font-weight: 500; font-size: 12px; }
+      button, .linkish {
+        background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 8px;
+        padding: 8px 12px; font: inherit; cursor: pointer;
+        box-shadow: 0 0 0 1px rgba(62, 198, 224, 0.35);
+      }
+      button.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); box-shadow: none; }
+      button:disabled { opacity: 0.5; }
+      label { display: block; color: var(--muted); font-size: 12px; margin: 10px 0 4px; }
+      input, textarea, select {
+        width: 100%; background: var(--field); color: var(--ink); border: 1px solid var(--line);
+        border-radius: 8px; padding: 8px; font: inherit;
+      }
+      textarea { min-height: 96px; font-family: "IBM Plex Mono", monospace; font-size: 13px; }
+      .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+      .split { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+      pre {
+        white-space: pre-wrap; word-break: break-word; background: var(--field); border: 1px solid var(--line);
+        border-radius: 8px; padding: 10px; font-family: "IBM Plex Mono", monospace; font-size: 12px;
+        max-height: 320px; overflow: auto;
+      }
+      .muted { color: var(--muted); }
+      .err { color: var(--bad); }
+      a.jump { color: var(--accent); cursor: pointer; text-decoration: none; font-family: "IBM Plex Mono", monospace; }
+      .tabs { display: flex; gap: 8px; margin-bottom: 8px; }
+      @media (max-width: 900px) {
+        .app { grid-template-columns: 1fr; }
+        aside { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+        nav { flex-direction: row; overflow-x: auto; }
+        .cards, .split { grid-template-columns: 1fr 1fr; }
+        .meta { text-align: left; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <aside>
+        <h1 class="brand">星际尘埃</h1>
+        <p class="brand-note">任务在 s3dfs 里排队。worker 领走租约，fork 一个进程来跑。</p>
+        <nav id="nav">
+          <a href="#overview">总览</a>
+          <a href="#programs">程序</a>
+          <a href="#jobs">任务</a>
+          <a href="#submit">提交</a>
+          <a href="#workers">节点</a>
+          <a href="#data">数据</a>
+          <a href="#kv">KV</a>
+        </nav>
+      </aside>
+      <main>
+        <header class="top">
+          <h2 id="title">总览</h2>
+          <div class="meta" id="meta">连接中</div>
+        </header>
+        <div id="view"></div>
+      </main>
+    </div>
+    <script>
+      const view = document.getElementById("view");
+      const title = document.getElementById("title");
+      const TITLES = { overview: "总览", programs: "程序", jobs: "任务", submit: "提交", workers: "节点", data: "数据", kv: "KV" };
+
+      function esc(s) {
+        return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      }
+      async function api(path, opts) {
+        const res = await fetch(path, opts);
+        const text = await res.text();
+        let body = null;
+        try { body = text ? JSON.parse(text) : null; } catch { body = { error: text }; }
+        if (!res.ok) throw new Error(body && body.error ? body.error : res.statusText);
+        return body;
+      }
+      function statusClass(s) {
+        if (s === "succeeded") return "ok";
+        if (s === "failed" || s === "cancelled") return "bad";
+        if (s === "running") return "run";
+        return "wait";
+      }
+      function jobLabel(job) {
+        if (job.program) return job.program.name + (job.args && job.args.length ? " " + job.args.join(" ") : "");
+        if (job.shell) return job.shell;
+        return (job.command || []).join(" ");
+      }
+      function route() {
+        const hash = location.hash.replace(/^#/, "") || "overview";
+        const [page, arg] = hash.split("/");
+        document.querySelectorAll("#nav a").forEach((a) => a.classList.toggle("active", a.getAttribute("href") === "#" + page));
+        title.textContent = TITLES[page] || "总览";
+        const fn = PAGES[page] || PAGES.overview;
+        fn(arg).catch((err) => { view.innerHTML = '<p class="err">' + esc(err.message) + "</p>"; });
+      }
+
+      const PAGES = {
+        async overview() {
+          const body = await api("/v1/overview");
+          const c = body.counts;
+          view.innerHTML =
+            '<div class="cards">' +
+            card(c.queued, "排队", "wait") + card(c.running, "运行", "run") + card(c.succeeded, "成功", "ok") +
+            card(c.failed, "失败", "bad") + card(body.workers.alive + "/" + body.workers.total, "节点", "") +
+            "</div>" +
+            '<section class="panel"><p class="muted">程序 ' + body.programs + " 个。下面是最近的任务。</p>" +
+            jobTable(body.recent) + "</section>";
+        },
+        async programs(name) {
+          if (name) return programDetail(name);
+          const body = await api("/v1/programs");
+          const rows = body.programs.map((p) =>
+            "<tr><td><a class='jump' href='#programs/" + esc(p.name) + "'>" + esc(p.name) + "</a></td><td>" + esc(p.kind) +
+            "</td><td>" + esc(p.runtime) + "</td><td>" + esc(p.current) + "</td><td>" + esc((p.args || []).join(" ")) + "</td></tr>"
+          ).join("");
+          view.innerHTML =
+            '<section class="panel"><table><tr><th>名字</th><th>类型</th><th>运行时</th><th>当前版本</th><th>默认参数</th></tr>' +
+            (rows || "<tr><td colspan='5' class='muted'>还没有程序。下面可以登记一个，或等示例 neo 写入桶。</td></tr>") +
+            "</table></section>" +
+            '<section class="panel" style="margin-top:12px"><h3>登记程序</h3>' +
+            '<p class="muted">脚本直接贴在下面。二进制用 base64。登记后任何节点都会拉到本地缓存再 fork。</p>' +
+            '<form id="pub"><div class="split"><div><label>名字</label><input name="name" required /></div>' +
+            '<div><label>版本</label><input name="version" value="1.0.0" required /></div></div>' +
+            '<div class="split"><div><label>类型</label><select name="kind"><option value="program">program</option><option value="agent">agent</option></select></div>' +
+            '<div><label>运行时</label><select name="runtime"><option>shell</option><option>node</option><option>python</option><option>binary</option></select></div></div>' +
+            '<label>入口文件名</label><input name="entry" value="run.sh" />' +
+            '<label>默认参数，空格分开</label><input name="args" placeholder="dag run show_time" />' +
+            '<label>程序文本</label><textarea name="artifactText">#!/bin/sh\necho 星际尘埃\n</textarea>' +
+            '<label>配置</label><textarea name="configText"></textarea>' +
+            '<p class="row" style="margin-top:12px"><button type="submit">登记</button><span id="pubmsg" class="muted"></span></p></form></section>';
+          document.getElementById("pub").onsubmit = async (ev) => {
+            ev.preventDefault();
+            const fd = new FormData(ev.target);
+            const msg = document.getElementById("pubmsg");
+            msg.textContent = "提交中";
+            try {
+              await api("/v1/programs/" + encodeURIComponent(fd.get("name")), {
+                method: "PUT",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  version: fd.get("version"),
+                  kind: fd.get("kind"),
+                  runtime: fd.get("runtime"),
+                  entry: fd.get("entry"),
+                  args: String(fd.get("args") || "").split(/\s+/).filter(Boolean),
+                  artifactText: fd.get("artifactText"),
+                  configText: fd.get("configText"),
+                }),
+              });
+              location.hash = "#programs/" + fd.get("name");
+            } catch (err) { msg.textContent = err.message; }
+          };
+        },
+        async jobs(id) {
+          if (id) return jobDetail(id);
+          const status = new URLSearchParams(location.search).get("status") || "";
+          view.innerHTML =
+            '<section class="panel"><div class="row"><label>状态</label><select id="st"><option value="">全部</option>' +
+            ["queued", "running", "succeeded", "failed", "cancelled"].map((s) => "<option>" + s + "</option>").join("") +
+            '</select><label>程序</label><input id="prog" style="max-width:180px" /><button id="go" class="ghost" type="button">筛选</button></div>' +
+            '<div id="jobtable"></div></section>';
+          document.getElementById("st").value = status;
+          document.getElementById("go").onclick = () => loadJobs();
+          loadJobs();
+          async function loadJobs() {
+            const q = new URLSearchParams();
+            const st = document.getElementById("st").value;
+            const prog = document.getElementById("prog").value.trim();
+            if (st) q.set("status", st);
+            if (prog) q.set("program", prog);
+            const body = await api("/v1/jobs?" + q.toString());
+            document.getElementById("jobtable").innerHTML = jobTable(body.jobs);
+          }
+        },
+        async submit() {
+          const programs = (await api("/v1/programs")).programs;
+          const options = programs.map((p) => "<option value='" + esc(p.name) + "'>" + esc(p.name) + " · " + esc((p.args || []).join(" ")) + "</option>").join("");
+          view.innerHTML =
+            '<section class="panel"><div class="tabs"><button type="button" id="tabp">已登记程序</button><button type="button" class="ghost" id="tabc">临时命令</button></div>' +
+            '<form id="sub"><div id="progfields"><label>程序</label><select name="program">' + (options || "<option value=''>还没有程序</option>") + "</select>" +
+            '<label>版本，留空用当前版本</label><input name="programVersion" />' +
+            '<label>参数 / 提示词</label><textarea name="prompt" placeholder="查看上海的天气"></textarea>' +
+            '<p class="muted">整段作为一个参数。留空则用程序自己的默认参数，例如 neo 的 dag run show_time。</p>' +
+            '<div class="split"><div><label>LLM 地址</label><input name="llmBaseUrl" placeholder="https://api.deepseek.com/v1" /></div>' +
+            '<div><label>模型</label><input name="llmModel" placeholder="deepseek-chat" /></div></div>' +
+            '<label>API key</label><input name="llmApiKey" type="password" autocomplete="off" />' +
+            '<p class="muted" id="keyhint">从已登记的配置带出。占位符不会当成密钥。</p></div>' +
+            '<div id="cmdfields" hidden><label>shell</label><textarea name="shell">echo 星际尘埃</textarea>' +
+            '<p class="muted">shell 走 /bin/sh -c。要直接 exec，把命令写进 command，用空格分开。</p><label>command</label><input name="command" /></div>' +
+            '<label>幂等键</label><input name="idempotencyKey" /><label>超时（秒）</label><input name="timeoutSec" value="120" />' +
+            '<p class="row" style="margin-top:12px"><button type="submit">提交</button><span id="submsg" class="muted"></span></p></form></section>';
+          const progfields = document.getElementById("progfields");
+          const cmdfields = document.getElementById("cmdfields");
+          document.getElementById("tabp").onclick = () => { progfields.hidden = false; cmdfields.hidden = true; };
+          document.getElementById("tabc").onclick = () => { progfields.hidden = true; cmdfields.hidden = false; };
+          const form = document.getElementById("sub");
+          if (programs.some((p) => p.name === "neo")) form.elements.program.value = "neo";
+          form.elements.program.addEventListener("change", () => fillLlm(form));
+          fillLlm(form);
+          form.onsubmit = async (ev) => {
+            ev.preventDefault();
+            const fd = new FormData(ev.target);
+            const msg = document.getElementById("submsg");
+            const key = fd.get("idempotencyKey") || ("ui-" + Date.now().toString(36));
+            const body = { idempotencyKey: key, timeoutSec: Number(fd.get("timeoutSec") || 120), maxAttempts: 1 };
+            if (!cmdfields.hidden) {
+              const command = String(fd.get("command") || "").split(/\s+/).filter(Boolean);
+              if (command.length) body.command = command;
+              else body.shell = fd.get("shell");
+            } else {
+              body.program = fd.get("program");
+              if (fd.get("programVersion")) body.programVersion = fd.get("programVersion");
+              const prompt = String(fd.get("prompt") || "").trim();
+              if (prompt) body.args = [prompt];
+              const base = String(fd.get("llmBaseUrl") || "").trim();
+              const model = String(fd.get("llmModel") || "").trim();
+              const apiKey = String(fd.get("llmApiKey") || "");
+              if (base) body.llmBaseUrl = base;
+              if (model) body.llmModel = model;
+              if (apiKey && !placeholderKey(apiKey)) body.llmApiKey = apiKey;
+            }
+            msg.textContent = "提交中";
+            try {
+              const res = await api("/v1/jobs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+              location.hash = "#jobs/" + res.job.id;
+            } catch (err) { msg.textContent = err.message; }
+          };
+        },
+        async workers() {
+          const body = await api("/v1/workers");
+          const rows = body.workers.map((w) =>
+            "<tr><td>" + esc(w.id) + "</td><td>" + esc(w.hostname) + "</td><td class='" + (w.stale ? "bad" : "ok") + "'>" +
+            (w.stale ? "超时" : "在线") + "</td><td>" + esc(w.seenAt) + "</td><td>" + esc(w.currentJob || "—") + "</td><td>process</td></tr>"
+          ).join("");
+          view.innerHTML = '<section class="panel"><table><tr><th>节点</th><th>主机</th><th>状态</th><th>心跳</th><th>当前任务</th><th>隔离</th></tr>' +
+            (rows || "<tr><td colspan='6' class='muted'>还没有心跳。pnpm dev 起来后这里会出现本机 worker。</td></tr>") + "</table></section>";
+        },
+        async data() {
+          view.innerHTML = '<section class="panel"><div class="row"><label>前缀</label><input id="prefix" value="data/" style="max-width:280px" />' +
+            '<button id="load" class="ghost" type="button">列出</button></div><div id="dlist"></div><pre id="dbody" hidden></pre></section>';
+          document.getElementById("load").onclick = load;
+          load();
+          async function load() {
+            const prefix = document.getElementById("prefix").value || "data/";
+            const body = await api("/v1/data?prefix=" + encodeURIComponent(prefix));
+            const keys = body.keys.filter((k) => !k.endsWith("/"));
+            document.getElementById("dlist").innerHTML = keys.length
+              ? "<ul>" + keys.map((k) => "<li><a class='jump' data-key='" + esc(k) + "'>" + esc(k) + "</a></li>").join("") + "</ul>"
+              : "<p class='muted'>这个前缀下还没有对象。</p>";
+            document.querySelectorAll("[data-key]").forEach((el) => {
+              el.onclick = async () => {
+                const obj = await api("/v1/data/object?key=" + encodeURIComponent(el.dataset.key));
+                const pre = document.getElementById("dbody");
+                pre.hidden = false;
+                pre.textContent = obj.text;
+              };
+            });
+          }
+        },
+        async kv() {
+          view.innerHTML = '<section class="panel"><div class="split"><form id="kvput"><label>namespace</label><input name="ns" value="default" />' +
+            '<label>key</label><input name="key" /><label>值</label><textarea name="text"></textarea>' +
+            '<p class="row" style="margin-top:12px"><button type="submit">写入</button><button class="ghost" id="kvdel" type="button">删除</button></p></form>' +
+            '<div><div class="row"><button class="ghost" id="kvlist" type="button">列出</button></div><div id="kvrows"></div><pre id="kvbody" hidden></pre></div></div></section>';
+          const form = document.getElementById("kvput");
+          document.getElementById("kvlist").onclick = list;
+          form.onsubmit = async (ev) => {
+            ev.preventDefault();
+            const fd = new FormData(form);
+            await api("/v1/kv/" + encodeURIComponent(fd.get("ns")) + "/item", {
+              method: "PUT", headers: { "content-type": "application/json" },
+              body: JSON.stringify({ key: fd.get("key"), text: fd.get("text") }),
+            });
+            list();
+          };
+          document.getElementById("kvdel").onclick = async () => {
+            const fd = new FormData(form);
+            await api("/v1/kv/" + encodeURIComponent(fd.get("ns")) + "/item?key=" + encodeURIComponent(fd.get("key")), { method: "DELETE" });
+            list();
+          };
+          list();
+          async function list() {
+            const ns = new FormData(form).get("ns") || "default";
+            const body = await api("/v1/kv/" + encodeURIComponent(ns));
+            document.getElementById("kvrows").innerHTML = body.items.length
+              ? "<ul>" + body.items.map((item) => "<li><a class='jump' data-k='" + esc(item.key) + "'>" + esc(item.key) + "</a> <span class='muted'>" + item.size + "</span></li>").join("") + "</ul>"
+              : "<p class='muted'>这个 namespace 是空的。</p>";
+            document.querySelectorAll("[data-k]").forEach((el) => {
+              el.onclick = async () => {
+                const obj = await api("/v1/kv/" + encodeURIComponent(ns) + "/item?key=" + encodeURIComponent(el.dataset.k));
+                const pre = document.getElementById("kvbody");
+                pre.hidden = false;
+                pre.textContent = obj.text;
+                form.elements.key.value = el.dataset.k;
+                form.elements.text.value = obj.text;
+              };
+            });
+          }
+        },
+      };
+
+      function placeholderKey(value) {
+        const text = String(value || "").trim();
+        if (!text) return true;
+        if (/^(your[_-]|placeholder|changeme|example)/i.test(text)) return true;
+        if (/your[_-][a-z0-9_-]*key/i.test(text)) return true;
+        return false;
+      }
+      function configField(text, name) {
+        const src = String(text || "");
+        const needle = name + ":";
+        let from = 0;
+        while (from < src.length) {
+          const at = src.indexOf(needle, from);
+          if (at < 0) return "";
+          const prev = at === 0 ? "" : src[at - 1];
+          if (prev && /[A-Za-z0-9_]/.test(prev)) {
+            from = at + 1;
+            continue;
+          }
+          const rest = src.slice(at + needle.length).trim();
+          const quoted = rest.match(/^"([^"]*)"|^'([^']*)'/);
+          if (!quoted) return "";
+          return quoted[1] != null ? quoted[1] : quoted[2];
+        }
+        return "";
+      }
+      function redactConfig(text) {
+        return String(text || "").replace(/api_key\s*:\s*(?:"[^"]*"|'[^']*')/g, 'api_key: "••••"');
+      }
+      async function fillLlm(form) {
+        const hint = document.getElementById("keyhint");
+        const name = form.elements.program.value;
+        if (!name) return;
+        const version = form.elements.programVersion.value.trim();
+        const query = version ? "?version=" + encodeURIComponent(version) : "";
+        try {
+          const cfg = await api("/v1/programs/" + encodeURIComponent(name) + "/config" + query);
+          form.elements.llmBaseUrl.value = configField(cfg.text, "base_url");
+          form.elements.llmModel.value = configField(cfg.text, "name");
+          const apiKey = configField(cfg.text, "api_key");
+          if (placeholderKey(apiKey)) {
+            form.elements.llmApiKey.value = "";
+            hint.textContent = apiKey ? "登记的是占位密钥，调用模型前要另填一把。" : "配置里没有密钥。";
+          } else {
+            form.elements.llmApiKey.value = apiKey;
+            hint.textContent = "已带出登记的密钥。页面上以密码框显示，不会写进任务日志。";
+          }
+        } catch (err) {
+          hint.textContent = err.message;
+        }
+      }
+      function card(n, label, cls) {
+        return '<div class="card"><div class="n ' + cls + '">' + esc(n) + '</div><div class="l">' + esc(label) + "</div></div>";
+      }
+      function jobTable(jobs) {
+        const rows = (jobs || []).map((job) =>
+          "<tr><td><a class='jump' href='#jobs/" + esc(job.id) + "'>" + esc(job.id) + "</a></td><td class='" + statusClass(job.status) + "'>" +
+          esc(job.status) + "</td><td>" + esc(job.attempt) + "/" + esc(job.maxAttempts) + "</td><td>" + esc(jobLabel(job)) +
+          "</td><td>" + esc(job.isolation || "—") + "</td></tr>"
+        ).join("");
+        return "<table><tr><th>任务</th><th>状态</th><th>次数</th><th>内容</th><th>隔离</th></tr>" +
+          (rows || "<tr><td colspan='5' class='muted'>还没有任务。</td></tr>") + "</table>";
+      }
+      async function programDetail(name) {
+        const body = await api("/v1/programs/" + encodeURIComponent(name));
+        let config = "";
+        try { config = (await api("/v1/programs/" + encodeURIComponent(name) + "/config")).text; } catch { config = ""; }
+        title.textContent = name;
+        view.innerHTML =
+          '<section class="panel"><p>' + esc(body.release.kind) + " · " + esc(body.release.runtime) + " · 当前 " + esc(body.release.version) +
+          "</p><p class='muted'>入口 " + esc(body.release.entry) + "。默认参数 " + esc((body.release.args || []).join(" ") || "无") +
+          "。校验 " + esc(body.release.checksum) + "</p>" +
+          "<p>版本：" + body.versions.map((v) => esc(v.version)).join("，") + "</p>" +
+          (name === "neo" ? "<p class='muted'>这是 NeoAgent 示例。默认任务是 dag run show_time，不需要模型密钥。对话和带 llm 的 DAG 要设 NEO_API_KEY。会话写在 data/neo。</p>" : "") +
+          "<h3>配置</h3><pre>" + esc(redactConfig(config) || "这个版本没有单独的配置对象。") + "</pre>" +
+          "<p><a class='jump' href='#submit'>用它提交任务</a></p></section>";
+      }
+      async function jobDetail(id) {
+        const body = await api("/v1/jobs/" + encodeURIComponent(id));
+        const job = body.job;
+        const log = await api("/v1/jobs/" + encodeURIComponent(id) + "/log");
+        const result = await api("/v1/jobs/" + encodeURIComponent(id) + "/result");
+        const attempts = await api("/v1/jobs/" + encodeURIComponent(id) + "/attempts");
+        title.textContent = job.id;
+        const attemptRows = attempts.attempts.map((row) =>
+          "<tr><td>" + row.attempt + "</td><td class='" + statusClass(row.status) + "'>" + esc(row.status) +
+          "</td><td>" + esc(row.exitCode) + "</td><td>" + esc(row.error || "—") + "</td><td>" + esc(row.at) + "</td></tr>"
+        ).join("");
+        view.innerHTML =
+          '<section class="panel"><p class="' + statusClass(job.status) + '">' + esc(job.status) + " · 第 " + job.attempt + "/" + job.maxAttempts +
+          " 次 · 隔离 " + esc(job.isolation || "process") + " · 退出码 " + esc(job.exitCode) + "</p>" +
+          "<p>" + esc(jobLabel(job)) + "</p>" +
+          "<p class='muted'>租约 " + esc(job.lease ? job.lease.owner + " 到 " + job.lease.expiresAt : "无") +
+          (job.lastError ? " · " + esc(job.lastError) : "") + "</p>" +
+          '<p class="row"><button id="cancel" class="ghost" type="button">取消</button><button id="again" type="button">重提</button></p>' +
+          "<h3>尝试</h3><table><tr><th>次数</th><th>结果</th><th>退出码</th><th>错误</th><th>时间</th></tr>" +
+          (attemptRows || "<tr><td colspan='5' class='muted'>还没有完成过的尝试。</td></tr>") + "</table>" +
+          "<h3>日志</h3><pre>" + esc(log.text || "暂无") + "</pre><h3>结果</h3><pre>" + esc(result.text || "暂无") + "</pre></section>";
+        document.getElementById("cancel").onclick = async () => {
+          await api("/v1/jobs/" + encodeURIComponent(id) + "/cancel", { method: "POST" });
+          jobDetail(id);
+        };
+        document.getElementById("again").onclick = async () => {
+          const res = await api("/v1/jobs/" + encodeURIComponent(id) + "/resubmit", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+          location.hash = "#jobs/" + res.job.id;
+        };
+      }
+
+      api("/health").then((body) => {
+        document.getElementById("meta").textContent = body.isolation + " · " + body.bucket + " · " + body.endpoint;
+      }).catch(() => { document.getElementById("meta").textContent = "连不上接口"; });
+      window.addEventListener("hashchange", route);
+      route();
+      setInterval(() => {
+        const page = (location.hash.replace(/^#/, "") || "overview").split("/")[0];
+        if (page === "overview" || page === "workers") route();
+      }, 4000);
+    </script>
+  </body>
+</html>

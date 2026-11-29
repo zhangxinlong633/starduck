@@ -1,0 +1,5 @@
+node_modules
+.microvm
+.git
+var
+*.log

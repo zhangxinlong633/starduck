@@ -1,0 +1,27 @@
+// 星际尘埃带上的 NeoAgent 配置。密钥只是占位符。
+// `neo dag run show_time` 不访问模型。
+// 对话、plan，以及带 llm 步骤的 DAG，要在提交时填写 API key，或由本机 config/config.json5 在登记时带上。
+// __DATA__ 会在启动时换成 data/neo 的本地目录。会话仍走 cwd 下的 .neo，由包装脚本指到这份数据。
+{
+  model: {
+    provider: "deepseek",
+    base_url: "https://api.deepseek.com/v1",
+    name: "deepseek-chat",
+    api_key: "YOUR_DEEPSEEK_API_KEY",
+    max_tokens: 1024,
+    temperature: 0.2,
+  },
+  memory: {
+    path: "__DATA__/MEMORY.md",
+    max_chars: 4000,
+  },
+  session: { max_turns: 10 },
+  capability_matrix: {
+    enabled: true,
+    root: ".",
+    directory: "capabilities",
+    max_rounds: 8,
+    shell_enabled: false,
+  },
+  dag_directory: "dags",
+}
