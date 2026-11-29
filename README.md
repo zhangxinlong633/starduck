@@ -1,5 +1,7 @@
 # 星际尘埃
 
+<img src="docs/assets/stardust-logo.jpg" alt="星际尘埃" width="480">
+
 调度层。任务、日志、结果、程序和运行数据都放在 [s3dfs](https://github.com/zhangxinlong633/s3dfs) 里。Worker 用条件写领租约，为每个任务 fork 一个进程，跑完把退出码、标准输出、标准错误和数据目录写回去。
 
 不另起数据库。协调用 s3dfs 的 `If-Match` 和 `If-None-Match`。ETag 是 s3dfs 的 CRC32，原样拿回来再送回去。密钥留空就是不签名的开发模式。`pnpm dev` 连不上 `:9000` 时，会在本机另起一个同协议的临时 API。
