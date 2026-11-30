@@ -63,17 +63,20 @@ export function createStardustMcpServer(jobs: JobStore, catalog: Catalog): McpSe
     });
   };
 
-  tool("list_jobs", "列出最近的任务。可按 status 和 program 筛选。", {
+  tool("list_jobs", "列出最近的任务。可按 status 和 program 筛选。用 nextCursor 翻页，不会扫全部任务。", {
     status: z.enum(["queued", "running", "succeeded", "failed", "cancelled"]).optional(),
     program: z.string().optional(),
     limit: z.number().int().min(1).max(200).optional(),
-  }, readOnly, async (args) => ({
-    jobs: (await jobs.list({
+    cursor: z.string().optional(),
+  }, readOnly, async (args) => {
+    const page = await jobs.list({
       status: optStr(args, "status") as "queued" | undefined,
       program: optStr(args, "program"),
       limit: optNum(args, "limit"),
-    })).map(publicJob),
-  }));
+      cursor: optStr(args, "cursor"),
+    });
+    return { jobs: page.jobs.map(publicJob), nextCursor: page.nextCursor };
+  });
 
   tool(
     "submit_job",

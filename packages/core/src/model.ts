@@ -44,6 +44,8 @@ export type JobRecord = {
   logKey: string;
   resultKey: string;
   errorKey: string;
+  /** 当前队列 key 里的到期时间。终态是 null。 */
+  queueReadyAt: number | null;
 };
 
 export type SubmitInput = {

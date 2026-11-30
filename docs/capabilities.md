@@ -12,11 +12,11 @@ JSON。`STARDUST_TOKEN` 为空时不检查调用方。设了以后，除 `/healt
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
 | `GET` | `/health` | 进程和桶。`isolation` 是 `process`。`auth` 表示有没有打开令牌 |
-| `GET` | `/v1/overview` | 排队、成功、失败、节点 |
+| `GET` | `/v1/overview` | 各状态总数、在线节点、最近几条。总数来自计数对象，不扫全部任务 |
 | `GET` `PUT` | `/v1/programs` `/v1/programs/:name` | 列出、登记 |
 | `GET` | `/v1/programs/:name/config` | 配置文本。查询参数 `version` |
 | `POST` | `/v1/jobs` | 提交。`program`、`shell`、`command` 三选一 |
-| `GET` | `/v1/jobs` `/v1/jobs/:id` | 列表和详情。可用 `status`、`program` 筛选 |
+| `GET` | `/v1/jobs` `/v1/jobs/:id` | 列表和详情。可用 `status`、`program`、`limit`、`cursor` 筛选。响应里有 `jobs` 和 `nextCursor`。控制台任务页按这个游标翻页 |
 | `GET` | `/v1/jobs/:id/log` `result` `attempts` | 日志、结果、每一轮 |
 | `POST` | `/v1/jobs/:id/cancel` `resubmit` | 取消、重提 |
 | `GET` | `/v1/workers` | 心跳 |

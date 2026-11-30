@@ -276,19 +276,38 @@ function ProgramDetail({ name }: { name: string }) {
   );
 }
 
+const JOB_PAGE = 50;
+
 function Jobs() {
   const [status, setStatus] = useState("");
   const [program, setProgram] = useState("");
+  const [applied, setApplied] = useState({ status: "", program: "" });
   const [jobs, setJobs] = useState<Job[] | null>(null);
   const [error, setError] = useState("");
-  const load = useCallback(async (st: string, prog: string) => {
+  const [cursors, setCursors] = useState<Array<string | null>>([null]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const load = useCallback(async (st: string, prog: string, history: Array<string | null>) => {
     const q = new URLSearchParams();
     if (st) q.set("status", st);
     if (prog) q.set("program", prog);
-    const body = await api(`/v1/jobs?${q.toString()}`) as { jobs: Job[] };
-    setJobs(body.jobs);
+    q.set("limit", String(JOB_PAGE));
+    const cursor = history[history.length - 1] ?? null;
+    if (cursor) q.set("cursor", cursor);
+    setLoading(true);
+    try {
+      const body = await api(`/v1/jobs?${q.toString()}`) as { jobs: Job[]; nextCursor: string | null };
+      setJobs(body.jobs);
+      setNextCursor(body.nextCursor);
+      setCursors(history);
+      setApplied({ status: st, program: prog });
+      setError("");
+    } finally {
+      setLoading(false);
+    }
   }, []);
-  useEffect(() => { load("", "").catch((err: Error) => setError(err.message)); }, [load]);
+  useEffect(() => { load("", "", [null]).catch((err: Error) => setError(err.message)); }, [load]);
+  const page = cursors.length;
   if (error) return <p className="err">{error}</p>;
   return (
     <section className="panel">
@@ -300,9 +319,14 @@ function Jobs() {
         </select>
         <label>程序</label>
         <input style={{ maxWidth: 180 }} value={program} onChange={(ev) => setProgram(ev.target.value)} />
-        <button className="ghost" type="button" onClick={() => load(status, program.trim()).catch((err: Error) => setError(err.message))}>筛选</button>
+        <button className="ghost" type="button" disabled={loading} onClick={() => load(status, program.trim(), [null]).catch((err: Error) => setError(err.message))}>筛选</button>
       </div>
       {jobs ? <JobTable jobs={jobs} /> : <p className="muted">正在读取任务。</p>}
+      <div className="row pager">
+        <button className="ghost" type="button" disabled={loading || page <= 1} onClick={() => load(applied.status, applied.program, cursors.slice(0, -1)).catch((err: Error) => setError(err.message))}>上一页</button>
+        <span className="muted">第 {page} 页{jobs ? ` · ${jobs.length} 条` : ""}</span>
+        <button className="ghost" type="button" disabled={loading || !nextCursor} onClick={() => load(applied.status, applied.program, [...cursors, nextCursor]).catch((err: Error) => setError(err.message))}>下一页</button>
+      </div>
     </section>
   );
 }

@@ -85,6 +85,7 @@ pre {
   border-radius: 8px; padding: 10px; font-family: "IBM Plex Mono", monospace; font-size: 12px;
   max-height: 360px; overflow: auto;
 }
+.pager { margin-top: 12px; }
 .muted { color: var(--muted); }
 .err { color: var(--bad); }
 a.jump, button.jump { color: var(--accent); cursor: pointer; text-decoration: none; font-family: "IBM Plex Mono", monospace; background: none; border: 0; box-shadow: none; padding: 0; }

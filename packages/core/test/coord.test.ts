@@ -57,7 +57,7 @@ describe("协调", () => {
     expect(a.job.id).toBe(b.job.id);
     expect([a.created, b.created].filter(Boolean)).toHaveLength(1);
     const listed = await jobs.list();
-    expect(listed).toHaveLength(1);
+    expect(listed.jobs).toHaveLength(1);
   });
 
   it("租约到期后别的 worker 可以再领，旧令牌不能完成", async () => {

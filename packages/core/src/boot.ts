@@ -17,8 +17,15 @@ export type Connected = {
 export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise<Connected> {
   const cfg = loadConfig(env);
   const connected = await connectStore(cfg, env);
-  const jobs = new JobStore({ objects: connected.store, bucket: cfg.bucket });
   const catalog = new Catalog(connected.store, cfg.bucket);
+  const jobs = new JobStore({
+    objects: connected.store,
+    bucket: cfg.bucket,
+    liveWorkers: async () => {
+      const rows = await catalog.workers();
+      return rows.filter((row) => !row.stale).map((row) => row.id);
+    },
+  });
   await jobs.open();
   return { cfg, jobs, catalog, endpoint: connected.endpoint, fallback: connected.fallback };
 }

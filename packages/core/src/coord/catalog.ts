@@ -65,7 +65,11 @@ export type PublishInput = {
   args: string[];
 };
 
-const STALE_MS = 30_000;
+export const WORKER_STALE_MS = 30_000;
+
+export function workerObjectId(id: string): string {
+  return id.replace(/[^\w.-]/g, "_").slice(0, 120) || "worker";
+}
 
 export class Catalog {
   constructor(
@@ -222,7 +226,7 @@ export class Catalog {
   }
 
   async beat(id: string, currentJob: string | null): Promise<WorkerBeat> {
-    const safe = id.replace(/[^\w.-]/g, "_").slice(0, 120) || "worker";
+    const safe = workerObjectId(id);
     const beat: WorkerBeat = {
       schema: 1,
       id: safe,
@@ -245,7 +249,7 @@ export class Catalog {
       const loaded = await this.readJson<WorkerBeat>(key);
       if (!loaded) continue;
       const seen = Date.parse(loaded.value.seenAt);
-      rows.push({ ...loaded.value, stale: !Number.isFinite(seen) || now - seen > STALE_MS });
+      rows.push({ ...loaded.value, stale: !Number.isFinite(seen) || now - seen > WORKER_STALE_MS });
     }
     rows.sort((a, b) => (a.id < b.id ? -1 : 1));
     return rows;
