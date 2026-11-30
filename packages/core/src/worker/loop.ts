@@ -28,7 +28,15 @@ export async function runWorker(opts: {
     await opts.catalog?.beat(opts.workerId, current).catch((err: unknown) => {
       log(`心跳失败 ${err instanceof Error ? err.message : ""}`);
     });
-    const lease = await opts.jobs.claim(opts.workerId);
+    let lease: Awaited<ReturnType<JobStore["claim"]>> = null;
+    try {
+      lease = await opts.jobs.claim(opts.workerId);
+    } catch (err) {
+      log(`领取失败 ${err instanceof Error ? err.message : ""}`);
+      if (opts.once) return;
+      await sleep(opts.pollMs, opts.signal);
+      continue;
+    }
     if (!lease) {
       if (opts.once) return;
       await sleep(opts.pollMs, opts.signal);

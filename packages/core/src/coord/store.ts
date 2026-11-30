@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { LeaseLost, PreconditionFailed } from "../errors.js";
+import { LeaseLost, PreconditionFailed, StorageError } from "../errors.js";
 import { workerObjectId } from "./catalog.js";
 import {
   JOB_STATUSES,
@@ -353,7 +353,8 @@ export class JobStore {
   private async migrateLegacyQueue(): Promise<void> {
     let startAfter: string | undefined;
     for (;;) {
-      const page = await this.objects.list(this.bucket, "queue/job_", { maxKeys: 100, startAfter });
+      const page = await this.readPage("queue/job_", 100, startAfter);
+      if (!page) return;
       for (const key of page.keys) {
         if (key.split("/").length !== 2) continue;
         await this.migrateLegacyKey(key);
@@ -366,10 +367,17 @@ export class JobStore {
   private async migrateLegacyKey(key: string): Promise<void> {
     const jobId = key.slice("queue/".length);
     if (!jobId || jobId.includes("/")) return;
-    const marker = await this.readJson<QueueMarker>(key);
-    const readyAt = marker && Number.isFinite(marker.value.readyAt) ? marker.value.readyAt : this.clock();
+    let marker: { value: QueueMarker; etag: string } | null;
+    try {
+      marker = await this.readJson<QueueMarker>(key);
+    } catch (err) {
+      if (!queueFault(err)) throw err;
+      return;
+    }
+    if (!marker) return;
+    const readyAt = Number.isFinite(marker.value.readyAt) ? marker.value.readyAt : this.clock();
     await this.putJson(queueObjectKey(jobId, readyAt, this.shardCount), { readyAt } satisfies QueueMarker);
-    await this.objects.delete(this.bucket, key);
+    await this.deleteQuiet(key);
     const loaded = await this.readJson<JobRecord>(recordKey(jobId));
     if (!loaded) return;
     if ((loaded.value.queueReadyAt ?? null) === readyAt) return;
@@ -377,6 +385,14 @@ export class JobStore {
   }
 
   private async ensureIndex(): Promise<void> {
+    try {
+      await this.backfillIndex();
+    } catch (err) {
+      if (!queueFault(err)) throw err;
+    }
+  }
+
+  private async backfillIndex(): Promise<void> {
     const marker = await this.objects.get(this.bucket, INDEX_READY);
     if (marker) return;
     const counts = emptyCounts();
@@ -405,7 +421,8 @@ export class JobStore {
     const prefix = `queue/${formatShard(shard, this.shardCount)}/`;
     let startAfter: string | undefined;
     for (;;) {
-      const page = await this.objects.list(this.bucket, prefix, { maxKeys: CLAIM_PAGE, startAfter });
+      const page = await this.readPage(prefix, CLAIM_PAGE, startAfter);
+      if (!page) return { claimed: null, nextReadyAt: null };
       if (page.keys.length === 0) return { claimed: null, nextReadyAt: null };
       for (const key of page.keys) {
         const parsed = parseQueueKey(key);
@@ -420,14 +437,18 @@ export class JobStore {
   }
 
   private async tryClaimKey(parsed: { readyAt: number; jobId: string }, key: string, workerId: string): Promise<ClaimHit | null> {
-    const loaded = await this.readJson<JobRecord>(recordKey(parsed.jobId));
+    const loaded = await this.readJson<JobRecord>(recordKey(parsed.jobId)).catch((err: unknown) => {
+      if (queueFault(err)) return null;
+      throw err;
+    });
     if (!loaded) {
-      await this.objects.delete(this.bucket, key);
+      if (await this.objectPresent(recordKey(parsed.jobId))) return null;
+      await this.deleteQuiet(key);
       return null;
     }
     const now = this.clock();
     if (isTerminal(loaded.value.status)) {
-      await this.objects.delete(this.bucket, key);
+      await this.deleteQuiet(key);
       return null;
     }
     if (!claimable(loaded.value, now)) {
@@ -445,7 +466,7 @@ export class JobStore {
         updatedAt: new Date(now).toISOString(),
       };
       if (!(await this.cas(loaded, next))) return null;
-      await this.afterCommit(loaded.value, next, parsed.readyAt);
+      await this.commitQuiet(loaded.value, next, parsed.readyAt);
       return null;
     }
     const token = randomBytes(16).toString("hex");
@@ -459,7 +480,7 @@ export class JobStore {
       updatedAt: new Date(now).toISOString(),
     };
     if (!(await this.cas(loaded, next))) return null;
-    await this.afterCommit(loaded.value, next, parsed.readyAt);
+    await this.commitQuiet(loaded.value, next, parsed.readyAt);
     return { job: next, token };
   }
 
@@ -486,6 +507,41 @@ export class JobStore {
     const shards = shardsForWorker(self, live, this.shardCount);
     this.ownedCache = { sig, shards };
     return shards;
+  }
+
+  private async commitQuiet(before: JobRecord, after: JobRecord, listedReadyAt?: number): Promise<void> {
+    try {
+      await this.afterCommit(before, after, listedReadyAt);
+    } catch (err) {
+      if (!queueFault(err)) throw err;
+    }
+  }
+
+  private async readPage(prefix: string, maxKeys: number, startAfter?: string) {
+    try {
+      return await this.objects.list(this.bucket, prefix, { maxKeys, startAfter });
+    } catch (err) {
+      if (!queueFault(err)) throw err;
+      return null;
+    }
+  }
+
+  /** 对象还在，只是这次没读出来。这种 key 留着，下一轮再试。 */
+  private async objectPresent(key: string): Promise<boolean> {
+    try {
+      return (await this.objects.get(this.bucket, key)) !== null;
+    } catch (err) {
+      if (queueFault(err)) return true;
+      throw err;
+    }
+  }
+
+  private async deleteQuiet(key: string): Promise<void> {
+    try {
+      await this.objects.delete(this.bucket, key);
+    } catch (err) {
+      if (!queueFault(err)) throw err;
+    }
   }
 
   private async afterCommit(before: JobRecord, after: JobRecord, listedReadyAt?: number): Promise<void> {
@@ -789,4 +845,10 @@ function normalizeCounts(value: Partial<StoredCounts> | undefined): JobCounts {
 
 function countsSignature(counts: JobCounts): string {
   return JOB_STATUSES.map((status) => counts[status]).join(":");
+}
+
+/** 副本缺失或存储暂时不可用。跳过这一条，不要让整个领取退出。 */
+function queueFault(err: unknown): boolean {
+  if (err instanceof StorageError && err.status >= 500) return true;
+  return err instanceof SyntaxError;
 }

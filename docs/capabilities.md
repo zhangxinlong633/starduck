@@ -16,7 +16,7 @@ JSON。`STARDUST_TOKEN` 为空时不检查调用方。设了以后，除 `/healt
 | `GET` `PUT` | `/v1/programs` `/v1/programs/:name` | 列出、登记 |
 | `GET` | `/v1/programs/:name/config` | 配置文本。查询参数 `version` |
 | `POST` | `/v1/jobs` | 提交。`program`、`shell`、`command` 三选一 |
-| `GET` | `/v1/jobs` `/v1/jobs/:id` | 列表和详情。可用 `status`、`program`、`limit`、`cursor` 筛选。响应里有 `jobs` 和 `nextCursor` |
+| `GET` | `/v1/jobs` `/v1/jobs/:id` | 列表和详情。可用 `status`、`program`、`limit`、`cursor` 筛选。响应里有 `jobs` 和 `nextCursor`。控制台任务页按这个游标翻页 |
 | `GET` | `/v1/jobs/:id/log` `result` `attempts` | 日志、结果、每一轮 |
 | `POST` | `/v1/jobs/:id/cancel` `resubmit` | 取消、重提 |
 | `GET` | `/v1/workers` | 心跳 |

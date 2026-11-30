@@ -2,8 +2,11 @@ import { describe, expect, it } from "bun:test";
 import { Catalog, WORKER_STALE_MS } from "../src/coord/catalog.js";
 import { JobStore, queueObjectKey, shardOf, shardsForWorker } from "../src/coord/store.js";
 import { createApp } from "../src/api/server.js";
+import { StorageError } from "../src/errors.js";
+import type { Isolate } from "../src/isolate/types.js";
 import type { SubmitInput } from "../src/model.js";
 import { MemoryObjectStore } from "../src/s3/store.js";
+import { runWorker } from "../src/worker/loop.js";
 
 function input(over: Partial<SubmitInput> = {}): SubmitInput {
   return {
@@ -364,5 +367,67 @@ describe("旧队列迁移", () => {
     const after = await objects.list("stardust", "queue/");
     expect(after.keys).not.toContain(`queue/${id}`);
     expect(after.keys.some((key) => key.split("/").length === 4 && key.endsWith(`/${id}`))).toBe(true);
+  });
+});
+
+describe("坏掉的队列对象", () => {
+  it("旧队列 key 读出 503 时，领取继续往下走并领到后面的任务", async () => {
+    const { jobs, objects, open, now } = setup({ shardCount: 4 });
+    await open();
+    const created = await jobs.submit(input({ idempotencyKey: "after-poison" }));
+    const poison = "queue/job_mx3956xk_f925793f";
+    await objects.put("stardust", poison, Buffer.from(JSON.stringify({ readyAt: now() })));
+    const origGet = objects.get.bind(objects);
+    objects.get = async (bucket, key) => {
+      if (key === poison) throw new StorageError("ServiceUnavailable: all data replicas failed", 503);
+      return origGet(bucket, key);
+    };
+    await objects.delete("stardust", "index/ready.json");
+    const fresh = new JobStore({
+      objects,
+      bucket: "stardust",
+      clock: () => now(),
+      retryDelayMs: () => 0,
+      shardCount: 4,
+    });
+    const claimed = await fresh.claim("worker-a");
+    expect(claimed?.job.id).toBe(created.job.id);
+  });
+
+  it("分片里某条记录读出 503 时，同一轮领取会跳过它并领走下一条", async () => {
+    const { jobs, objects, open } = setup({ shardCount: 1 });
+    await open();
+    const first = await jobs.submit(input({ idempotencyKey: "due-a" }));
+    const second = await jobs.submit(input({ idempotencyKey: "due-b" }));
+    const page = await objects.list("stardust", "queue/0000/");
+    const head = page.keys[0]?.split("/").pop() ?? "";
+    const other = head === first.job.id ? second.job.id : first.job.id;
+    expect(head).not.toBe("");
+    const origGet = objects.get.bind(objects);
+    objects.get = async (bucket, key) => {
+      if (key === `jobs/${head}/record.json`) throw new StorageError("ServiceUnavailable: all data replicas failed", 503);
+      return origGet(bucket, key);
+    };
+    const claimed = await jobs.claim("worker-a");
+    expect(claimed?.job.id).toBe(other);
+    expect((await jobs.get(other))?.status).toBe("running");
+  });
+
+  it("领取抛出存储错误时 worker 留在轮询里", async () => {
+    const ac = new AbortController();
+    const jobs = {
+      claim: async () => {
+        throw new StorageError("ServiceUnavailable: all data replicas failed", 503);
+      },
+    } as unknown as JobStore;
+    const isolate: Isolate = { name: "process", run: async () => { throw new Error("不应该执行"); } };
+    await runWorker({
+      jobs,
+      isolate,
+      workerId: "worker-a",
+      pollMs: 5,
+      signal: ac.signal,
+      once: true,
+    });
   });
 });
