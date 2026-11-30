@@ -15,7 +15,7 @@ An agent uses the same queue through [MCP](docs/mcp.md). The contract is [For ag
 | Feature | What it does today |
 | --- | --- |
 | One durable store | Jobs, programs, data, and KV live in one s3dfs bucket. Coordination uses `If-Match` and `If-None-Match` |
-| Claim, lease, retry | A worker claims a visible job, holds a lease, and retries with backoff. The same idempotency key returns the original job |
+| Claim, lease, retry | A worker claims only due jobs on the shards it owns, holds a lease, and retries with backoff. The same idempotency key returns the original job. Job lists and the overview read an index instead of scanning every job |
 | Process fork | `shell` runs under `/bin/sh -c`. `command` is exec'd. `program` is downloaded, cached, and fork'd. Isolation is `process` |
 | Programs | `bin/<name>` keeps a pointer and versioned releases. The sample program is NeoAgent |
 | Data and KV | `data/<name>/` and `data/jobs/<id>/` go out with the job and come back. KV is shared across workers |
@@ -23,7 +23,7 @@ An agent uses the same queue through [MCP](docs/mcp.md). The contract is [For ag
 | Optional caller token | An empty `STARDUST_TOKEN` is unsigned dev mode. A set token requires `Authorization: Bearer` or `x-stardust-token` on `/v1`. `/health` stays open |
 | MCP | List, submit, get, cancel, and resubmit jobs. Read logs and results. List programs, config, and workers. Read and write data and KV |
 
-Not provided yet: multi-tenant auth, quotas, a sandbox, cgroup limits, log append, queue sharding, and merge when two jobs write the same `data/<name>/` object. See [Todo](docs/todo.md).
+Not provided yet: multi-tenant auth, quotas, a sandbox, cgroup limits, log append, and merge when two jobs write the same `data/<name>/` object. See [Todo](docs/todo.md).
 
 ## Documents
 

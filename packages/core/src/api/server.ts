@@ -184,16 +184,15 @@ function safeEqual(given: string, expected: string): boolean {
 }
 
 async function overview(deps: AppDeps): Promise<HttpResult> {
-  const jobs = await deps.jobs.list({ limit: 200 });
-  const counts: Record<JobStatus, number> = { queued: 0, running: 0, succeeded: 0, failed: 0, cancelled: 0 };
-  for (const job of jobs) counts[job.status] += 1;
+  const counts = await deps.jobs.counts();
+  const recent = await deps.jobs.list({ limit: 8 });
   const workers = await deps.catalog.workers();
   const programs = await deps.catalog.listPrograms();
   return json(200, {
     counts,
     workers: { total: workers.length, alive: workers.filter((row) => !row.stale).length },
     programs: programs.length,
-    recent: jobs.slice(0, 8).map(publicJob),
+    recent: recent.jobs.map(publicJob),
   });
 }
 
@@ -219,12 +218,13 @@ async function listJobs(deps: AppDeps, req: Incoming): Promise<HttpResult> {
   if (status && !["queued", "running", "succeeded", "failed", "cancelled"].includes(status)) {
     throw new HttpError(400, "status 不合法");
   }
-  const jobs = await deps.jobs.list({
+  const page = await deps.jobs.list({
     status: status as JobStatus | undefined,
     program: program || undefined,
     limit: Number.isInteger(limit) ? Math.min(200, Math.max(1, limit)) : 100,
+    cursor: req.searchParams.get("cursor") || undefined,
   });
-  return json(200, { jobs: jobs.map(publicJob) });
+  return json(200, { jobs: page.jobs.map(publicJob), nextCursor: page.nextCursor });
 }
 
 async function submitJob(deps: AppDeps, body: unknown): Promise<HttpResult> {
