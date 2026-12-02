@@ -1,0 +1,233 @@
+import { createHash } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { PRI_MIN_BATCH, PRI_MAX_BATCH } from "../coord/ule.js";
+import { MemoryRunQueue, policyOf, type QueueItem, type QueueKind, type QueuePolicy } from "./memory.js";
+
+export type QueuePeer = { id: string; url: string };
+
+type RingPeer = QueuePeer & { pos: number };
+
+export function chordPos(name: string): number {
+  const digest = createHash("sha256").update(name).digest();
+  return digest.readUInt32BE(0);
+}
+
+export function ringOf(peers: QueuePeer[]): RingPeer[] {
+  return peers
+    .map((peer) => ({ ...peer, pos: chordPos(peer.id) }))
+    .sort((a, b) => a.pos - b.pos || (a.id < b.id ? -1 : 1));
+}
+
+/** key 的后继。节点按 Chord 位置顺时针排列。 */
+export function successor(peers: QueuePeer[], key: string): QueuePeer {
+  const ring = ringOf(peers);
+  if (ring.length === 0) throw new Error("没有队列节点");
+  const pos = chordPos(key);
+  return ring.find((peer) => peer.pos >= pos) ?? ring[0]!;
+}
+
+export function replicaOf(peers: QueuePeer[], key: string): QueuePeer | null {
+  const ring = ringOf(peers);
+  if (ring.length < 2) return null;
+  const primary = successor(peers, key);
+  const index = ring.findIndex((peer) => peer.id === primary.id);
+  const next = ring[(index + 1) % ring.length]!;
+  return next.id === primary.id ? null : next;
+}
+
+export function policyFor(kind: QueueKind): QueuePolicy {
+  return policyOf(kind);
+}
+
+/**
+ * 队列在尘埃进程的内存里。Chord 只决定 ule/rt、ule/ts、ule/idle 落在哪一台。
+ * 副本在后继上。本机是主键时直接改内存，否则发到后继。
+ */
+export class ChordQueue {
+  private server: ReturnType<typeof createServer> | null = null;
+  private listening = false;
+
+  constructor(
+    private peers: QueuePeer[],
+    private selfId: string,
+    private local = new MemoryRunQueue(),
+  ) {}
+
+  async listen(port: number, host = "0.0.0.0"): Promise<void> {
+    if (this.server) return;
+    const server = createServer((req, res) => {
+      void this.handle(req, res);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, host, () => resolve());
+    });
+    this.server = server;
+    this.listening = true;
+  }
+
+  async close(): Promise<void> {
+    const server = this.server;
+    this.server = null;
+    if (!server) return;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  push(item: QueueItem, now: number): Promise<void> {
+    return this.send(policyFor(item.kind), "push", { item, now });
+  }
+
+  async pop(now: number): Promise<QueueItem | null> {
+    for (const policy of ["ule/rt", "ule/ts", "ule/idle"] as const) {
+      try {
+        const body = (await this.send(policy, "pop", { now, policy })) as { item?: QueueItem | null };
+        if (body?.item) return body.item;
+      } catch {
+        const replica = replicaOf(this.peers, policy);
+        if (!replica) continue;
+        const body = (await this.post(replica, "pop", { now, policy })) as { item?: QueueItem | null };
+        if (body?.item) return body.item;
+      }
+    }
+    return null;
+  }
+
+  nack(item: QueueItem): Promise<void> {
+    return this.send(policyFor(item.kind), "nack", { item });
+  }
+
+  async ack(id: string): Promise<void> {
+    await Promise.all(
+      (["ule/rt", "ule/ts", "ule/idle"] as const).map((policy) => this.send(policy, "ack", { id, policy })),
+    );
+  }
+
+  async extend(id: string, readyAt: number): Promise<void> {
+    await Promise.all(
+      (["ule/rt", "ule/ts", "ule/idle"] as const).map((policy) => this.send(policy, "extend", { id, readyAt, policy })),
+    );
+  }
+
+  private owns(policy: QueuePolicy): boolean {
+    return this.listening && successor(this.peers, policy).id === this.selfId;
+  }
+
+  private async send(policy: QueuePolicy, op: string, payload: unknown, replicaOnly = false): Promise<unknown> {
+    if (replicaOnly) {
+      await this.copy(policy, op, payload);
+      return { ok: true };
+    }
+    if (this.owns(policy)) {
+      const result = await this.apply(op, payload);
+      if (op !== "pop") await this.copy(policy, op, payload);
+      return result;
+    }
+    return this.post(successor(this.peers, policy), op, payload);
+  }
+
+  private async copy(policy: QueuePolicy, op: string, payload: unknown): Promise<void> {
+    const replica = replicaOf(this.peers, policy);
+    if (!replica || replica.id === this.selfId) return;
+    try {
+      await this.post(replica, op, payload, true);
+    } catch {
+      // 后继暂时不在。主键上的内存队列仍然有效。
+    }
+  }
+
+  private async apply(op: string, payload: unknown): Promise<unknown> {
+    const body = payload as {
+      item?: QueueItem;
+      now?: number;
+      policy?: QueuePolicy;
+      id?: string;
+      readyAt?: number;
+    };
+    if (op === "push" && body.item) {
+      await this.local.push(body.item, body.now ?? body.item.readyAt);
+      return { ok: true };
+    }
+    if (op === "pop") {
+      const item = await this.local.pop(body.now ?? Date.now(), body.policy);
+      return { item };
+    }
+    if (op === "nack" && body.item) {
+      await this.local.nack(body.item);
+      return { ok: true };
+    }
+    if (op === "ack" && body.id) {
+      await this.local.ack(body.id);
+      return { ok: true };
+    }
+    if (op === "extend" && body.id && body.readyAt !== undefined) {
+      await this.local.extend(body.id, body.readyAt);
+      return { ok: true };
+    }
+    return { ok: false };
+  }
+
+  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const op = (req.url ?? "").replace(/^\/queue\//, "").split("?")[0] ?? "";
+      const payload = await readBody(req);
+      const copied = req.headers["x-stardust-queue-copy"] === "1";
+      const policy = policyFrom(op, payload);
+      if (policy && !this.owns(policy) && !copied) {
+        const forwarded = await this.post(successor(this.peers, policy), op, payload);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(forwarded ?? { ok: true }));
+        return;
+      }
+      const result = await this.apply(op, payload);
+      if (policy && !copied) await this.copy(policy, op, payload);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(result ?? { ok: true }));
+    } catch (err) {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: err instanceof Error ? err.message : "队列失败" }));
+    }
+  }
+
+  private async post(peer: QueuePeer, op: string, payload: unknown, copy = false): Promise<unknown> {
+    const res = await fetch(`${peer.url}/queue/${op}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(copy ? { "x-stardust-queue-copy": "1" } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(`队列 ${peer.id} ${op} ${res.status}`);
+    return res.json();
+  }
+}
+
+function policyFrom(op: string, payload: unknown): QueuePolicy | null {
+  const body = payload as { item?: QueueItem; policy?: QueuePolicy };
+  if (body.policy) return body.policy;
+  if (body.item) return policyFor(body.item.kind);
+  if (op === "ack" || op === "extend") return "ule/rt";
+  return null;
+}
+
+function readBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      if (!text) return resolve({});
+      try {
+        resolve(JSON.parse(text));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+export function kindForPriority(pri: number): QueueKind {
+  if (pri >= PRI_MIN_BATCH && pri <= PRI_MAX_BATCH) return "slice";
+  return "wakeup";
+}

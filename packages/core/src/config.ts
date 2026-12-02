@@ -19,6 +19,11 @@ export type Config = {
   mcpHost: string;
   mcpPort: number;
   mcpToken: string;
+  nodeId: string;
+  queuePeers: { id: string; url: string }[];
+  queueListen: boolean;
+  queuePort: number;
+  queueHost: string;
 };
 
 function num(raw: string | undefined, fallback: number): number {
@@ -46,5 +51,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     mcpHost: env.STARDUST_MCP_HOST ?? "127.0.0.1",
     mcpPort: num(env.STARDUST_MCP_PORT, 9742),
     mcpToken: env.STARDUST_MCP_TOKEN ?? "",
+    nodeId: env.STARDUST_NODE_ID || hostname(),
+    queuePeers: parsePeers(env.STARDUST_QUEUE_PEERS),
+    queueListen: env.STARDUST_QUEUE_LISTEN === "1",
+    queuePort: num(env.STARDUST_QUEUE_PORT, 9750),
+    queueHost: env.STARDUST_QUEUE_HOST ?? "0.0.0.0",
   };
+}
+
+function parsePeers(raw: string | undefined): { id: string; url: string }[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const eq = part.indexOf("=");
+      return { id: part.slice(0, eq), url: part.slice(eq + 1).replace(/\/$/, "") };
+    })
+    .filter((peer) => peer.id && peer.url);
 }

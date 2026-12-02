@@ -44,6 +44,7 @@ export type JobRecord = {
   logKey: string;
   resultKey: string;
   errorKey: string;
+  queueKey: string | null;
 };
 
 export type SubmitInput = {

@@ -3,6 +3,7 @@ import path from "node:path";
 import { LeaseLost } from "../errors.js";
 import type { Catalog } from "../coord/catalog.js";
 import type { JobStore } from "../coord/store.js";
+import type { JobRecord } from "../model.js";
 import type { Isolate } from "../isolate/types.js";
 import { prepareRun } from "./prepare.js";
 
@@ -28,7 +29,15 @@ export async function runWorker(opts: {
     await opts.catalog?.beat(opts.workerId, current).catch((err: unknown) => {
       log(`心跳失败 ${err instanceof Error ? err.message : ""}`);
     });
-    const lease = await opts.jobs.claim(opts.workerId);
+    let lease: Awaited<ReturnType<JobStore["claim"]>> | null = null;
+    try {
+      lease = await opts.jobs.claim(opts.workerId);
+    } catch (err: unknown) {
+      log(`领取失败 ${err instanceof Error ? err.message : ""}`);
+      if (opts.once) throw err;
+      await sleep(opts.pollMs, opts.signal);
+      continue;
+    }
     if (!lease) {
       if (opts.once) return;
       await sleep(opts.pollMs, opts.signal);
@@ -37,7 +46,7 @@ export async function runWorker(opts: {
     current = lease.job.id;
     log(`领取 ${lease.job.id} attempt=${lease.job.attempt} isolation=${opts.isolate.name}`);
     await opts.catalog?.beat(opts.workerId, current).catch(() => undefined);
-    await executeOne(opts, lease.job.id, lease.token);
+    await executeOne(opts, lease.job, lease.token);
     current = null;
     if (opts.once) return;
   }
@@ -53,12 +62,12 @@ async function executeOne(
     bucket?: string;
     kvUrl?: string;
   },
-  id: string,
+  job: JobRecord,
   token: string,
 ): Promise<void> {
   const jobs = opts.jobs;
-  const job = await jobs.get(id);
-  if (!job || job.lease?.token !== token) return;
+  const id = job.id;
+  if (job.lease?.token !== token) return;
   const payload = job.payloadKey ? Buffer.from((await jobs.readText(job.payloadKey)) ?? "") : null;
   const ac = new AbortController();
   let lost = false;

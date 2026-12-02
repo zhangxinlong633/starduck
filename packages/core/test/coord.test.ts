@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { JobStore } from "../src/coord/store.js";
-import { LeaseLost } from "../src/errors.js";
+import { LeaseLost, StorageError } from "../src/errors.js";
 import type { SubmitInput } from "../src/model.js";
 import { MemoryObjectStore } from "../src/s3/store.js";
 
@@ -97,6 +97,65 @@ describe("协调", () => {
     const cancelled = await jobs.cancel(created.job.id);
     expect(cancelled.status).toBe("cancelled");
     expect(await jobs.claim("worker-a")).toBeNull();
+  });
+
+  it("队列里有一份读不出来的标记时，仍然领走后面的任务", async () => {
+    const { jobs, objects } = await setup();
+    const created = await jobs.submit(input({ idempotencyKey: "good" }));
+    const badKey = "queue/job_bad";
+    await objects.put("stardust", badKey, Buffer.from("{}"));
+    const inner = objects.get.bind(objects);
+    objects.get = async (bucket, key) => {
+      if (key === badKey) throw new StorageError("all data replicas failed", 503);
+      return inner(bucket, key);
+    };
+    const lease = await jobs.claim("worker-a");
+    expect(lease?.job.id).toBe(created.job.id);
+  });
+
+  it("新任务按提交顺序领，跑过再入队的排在新任务后面", async () => {
+    const { jobs, advance } = await setup(() => 0);
+    const first = await jobs.submit(input({ idempotencyKey: "first", maxAttempts: 2 }));
+    advance(1);
+    const second = await jobs.submit(input({ idempotencyKey: "second", maxAttempts: 1 }));
+    const claimed = await jobs.claim("worker-a");
+    expect(claimed?.job.id).toBe(first.job.id);
+    await jobs.fail(first.job.id, claimed!.token, { exitCode: 1, isolation: "process", error: "再来" });
+    advance(1);
+    const fresh = await jobs.submit(input({ idempotencyKey: "fresh", maxAttempts: 1 }));
+    const next = await jobs.claim("worker-b");
+    expect(next?.job.id).toBe(second.job.id);
+    const after = await jobs.claim("worker-c");
+    expect(after?.job.id).toBe(fresh.job.id);
+    const retried = await jobs.claim("worker-d");
+    expect(retried?.job.id).toBe(first.job.id);
+  });
+
+  it("领取只看队头，不把整条队列读出来", async () => {
+    const { jobs, objects } = await setup();
+    for (let i = 0; i < 40; i += 1) {
+      await jobs.submit(input({ idempotencyKey: `bulk-${i}` }));
+    }
+    const seen: number[] = [];
+    const original = objects.list.bind(objects);
+    objects.list = async (bucket, prefix, opts) => {
+      seen.push(opts?.maxKeys ?? 1000);
+      return original(bucket, prefix, opts);
+    };
+    const claimed = await jobs.claim("worker-a");
+    expect(claimed).not.toBeNull();
+    expect(seen).toHaveLength(0);
+  });
+
+  it("心跳换过租约标记后，完成时把当前标记删掉", async () => {
+    const { jobs, objects, advance } = await setup();
+    await jobs.submit(input({ visibilityTimeoutSec: 30 }));
+    const lease = await jobs.claim("worker-a");
+    advance(1_000);
+    await jobs.heartbeat(lease!.job.id, lease!.token);
+    await jobs.succeed(lease!.job.id, lease!.token, { exitCode: 0, isolation: "process" });
+    const left = await objects.list("stardust", "queue/sleep/", { maxKeys: 10 });
+    expect(left.keys).toHaveLength(0);
   });
 
   it("心跳会把可见性超时往后推", async () => {

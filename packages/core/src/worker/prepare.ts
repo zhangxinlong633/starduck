@@ -38,7 +38,7 @@ export async function prepareRun(opts: {
   const programName = opts.job.program?.name ?? null;
   const sharedPrefix = programName ? `data/${programName}/` : null;
   if (sharedPrefix) await downloadPrefix(opts.catalog, sharedPrefix, dataDir);
-  await downloadPrefix(opts.catalog, `data/jobs/${opts.job.id}/`, jobDir);
+  if (opts.job.attempt > 1) await downloadPrefix(opts.catalog, `data/jobs/${opts.job.id}/`, jobDir);
 
   let shell = opts.job.shell;
   let command = opts.job.command;

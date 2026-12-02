@@ -1,5 +1,17 @@
 import { createHash, randomBytes } from "node:crypto";
-import { LeaseLost, PreconditionFailed } from "../errors.js";
+import {
+  PRI_MIN_BATCH,
+  RQ_TS_POL_MODULO,
+  type TdqOffsets,
+  jobIdFromQueueKey,
+  queueObjectKey,
+  sleepObjectKey,
+  sleepReadyAt,
+  tickInsertOffset,
+  timeshareStartAfter,
+  wakeupPriority,
+} from "./ule.js";
+import { LeaseLost, PreconditionFailed, StorageError } from "../errors.js";
 import {
   claimable,
   isTerminal,
@@ -10,6 +22,7 @@ import {
   type QueueMarker,
   type SubmitInput,
 } from "../model.js";
+import { MemoryRunQueue, type QueueItem, type RunQueue } from "../queue/memory.js";
 import type { ObjectStore } from "../s3/store.js";
 
 export type Clock = () => number;
@@ -19,6 +32,7 @@ export type JobStoreOptions = {
   bucket: string;
   clock?: Clock;
   retryDelayMs?: (attempt: number) => number;
+  queue?: RunQueue;
 };
 
 const defaultRetryDelay = (attempt: number) => Math.min(30_000, 1000 * 2 ** Math.max(0, attempt - 1));
@@ -28,12 +42,18 @@ export class JobStore {
   private bucket: string;
   private clock: Clock;
   private retryDelayMs: (attempt: number) => number;
+  private owned = new Map<string, { etag: string; job: JobRecord }>();
+  private tdqCache: { etag: string; value: TdqOffsets } | null = null;
+  private sleepCheckAt = 0;
+  private lastTickAt = 0;
+  private queue: RunQueue;
 
   constructor(opts: JobStoreOptions) {
     this.objects = opts.objects;
     this.bucket = opts.bucket;
     this.clock = opts.clock ?? (() => Date.now());
     this.retryDelayMs = opts.retryDelayMs ?? defaultRetryDelay;
+    this.queue = opts.queue ?? new MemoryRunQueue();
   }
 
   async open(): Promise<void> {
@@ -74,18 +94,20 @@ export class JobStore {
       await this.objects.put(this.bucket, payloadKey(jobId), Buffer.from(input.payloadText));
     }
     const record = newRecord(jobId, input, now);
+    let etag: string;
     try {
-      await this.putJson(recordKey(jobId), record, { ifNoneMatch: "*" });
+      etag = await this.putJson(recordKey(jobId), record, { ifNoneMatch: "*" });
     } catch (err) {
       if (!(err instanceof PreconditionFailed)) throw err;
       const raced = await this.get(jobId);
       if (raced) {
         await this.ensureQueued(raced);
-        return { job: raced, created: false };
+        return { job: raced, created: createdSlot };
       }
       throw err;
     }
-    await this.putJson(queueKey(jobId), { readyAt: now } satisfies QueueMarker);
+    this.owned.set(jobId, { etag, job: record });
+    await this.queue.push({ id: jobId, job: record, etag, kind: "wakeup", readyAt: now }, now);
     return { job: record, created: createdSlot };
   }
 
@@ -112,79 +134,131 @@ export class JobStore {
 
   async claim(workerId: string): Promise<{ job: JobRecord; token: string } | null> {
     const now = this.clock();
-    const keys = await this.listKeys("queue/");
-    for (const key of keys) {
-      const jobId = key.slice("queue/".length);
-      if (!jobId || jobId.includes("/")) continue;
-      const marker = await this.readJson<QueueMarker>(key);
-      if (marker && marker.value.readyAt > now) continue;
-      const loaded = await this.readJson<JobRecord>(recordKey(jobId));
-      if (!loaded) {
-        await this.objects.delete(this.bucket, key);
-        continue;
-      }
-      if (isTerminal(loaded.value.status)) {
-        await this.objects.delete(this.bucket, key);
-        continue;
-      }
-      if (!claimable(loaded.value, now)) continue;
-      const nextAttempt = loaded.value.attempt + 1;
-      if (nextAttempt > loaded.value.maxAttempts) {
-        await this.cas(loaded, {
-          ...loaded.value,
-          status: "failed",
-          lease: null,
-          lastError: loaded.value.lastError ?? "超过最大重试次数",
-          updatedAt: new Date(now).toISOString(),
-        });
-        await this.objects.delete(this.bucket, key);
-        continue;
-      }
-      const token = randomBytes(16).toString("hex");
-      const expiresAt = new Date(now + loaded.value.visibilityTimeoutSec * 1000).toISOString();
-      const next: JobRecord = {
-        ...loaded.value,
-        status: "running",
-        attempt: nextAttempt,
-        lease: { owner: workerId, token, expiresAt },
-        updatedAt: new Date(now).toISOString(),
-      };
-      const won = await this.cas(loaded, next);
-      if (!won) continue;
-      await this.putJson(queueKey(jobId), { readyAt: Date.parse(expiresAt) } satisfies QueueMarker);
-      return { job: next, token };
+    for (let i = 0; i < 8; i += 1) {
+      const item = await this.queue.pop(now);
+      if (!item) return null;
+      const taken = await this.takeQueued(item, workerId, now);
+      if (taken === "skip") continue;
+      return taken;
     }
     return null;
   }
 
+  private async takeQueued(
+    item: QueueItem,
+    workerId: string,
+    now: number,
+  ): Promise<{ job: JobRecord; token: string } | "skip" | null> {
+    const job = item.job;
+    if (isTerminal(job.status)) {
+      await this.queue.ack(job.id);
+      return "skip";
+    }
+    const nextAttempt = job.attempt + 1;
+    if (nextAttempt > job.maxAttempts) {
+      try {
+        await this.putJson(
+          recordKey(job.id),
+          {
+            ...job,
+            status: "failed",
+            lease: null,
+            queueKey: null,
+            lastError: job.lastError ?? "超过最大重试次数",
+            updatedAt: new Date(now).toISOString(),
+          },
+          { ifMatch: item.etag },
+        );
+      } catch (err) {
+        if (!(err instanceof PreconditionFailed)) throw err;
+      }
+      await this.queue.ack(job.id);
+      return "skip";
+    }
+    const token = randomBytes(16).toString("hex");
+    const expiresAt = new Date(now + job.visibilityTimeoutSec * 1000).toISOString();
+    const next: JobRecord = {
+      ...job,
+      status: "running",
+      attempt: nextAttempt,
+      lease: { owner: workerId, token, expiresAt },
+      queueKey: null,
+      updatedAt: new Date(now).toISOString(),
+    };
+    try {
+      const etag = await this.putJson(recordKey(job.id), next, { ifMatch: item.etag });
+      this.owned.set(job.id, { etag, job: next });
+      return { job: next, token };
+    } catch (err) {
+      if (!(err instanceof PreconditionFailed)) throw err;
+      const loaded = await this.readJson<JobRecord>(recordKey(job.id));
+      if (!loaded || isTerminal(loaded.value.status) || (!claimable(loaded.value, now) && loaded.value.status !== "queued")) {
+        await this.queue.ack(job.id);
+        return "skip";
+      }
+      await this.queue.nack({ ...item, job: loaded.value, etag: loaded.etag, readyAt: now });
+      return "skip";
+    }
+  }
+
   async heartbeat(id: string, token: string): Promise<JobRecord> {
     const now = this.clock();
-    const job = await this.mutateOwned(id, token, (current) => {
-      const expiresAt = new Date(now + current.visibilityTimeoutSec * 1000).toISOString();
-      return {
-        ...current,
-        lease: { owner: current.lease?.owner ?? "", token, expiresAt },
-        updatedAt: new Date(now).toISOString(),
-      };
-    });
-    if (job.lease) {
-      await this.putJson(queueKey(id), { readyAt: Date.parse(job.lease.expiresAt) } satisfies QueueMarker);
+    const loaded = await this.readJson<JobRecord>(recordKey(id));
+    if (!loaded || loaded.value.status !== "running" || loaded.value.lease?.token !== token) {
+      throw new LeaseLost();
     }
+    const expiresAt = new Date(now + loaded.value.visibilityTimeoutSec * 1000).toISOString();
+    const readyAt = Date.parse(expiresAt);
+    const job = await this.mutateOwned(id, token, (current) => ({
+      ...current,
+      lease: { owner: current.lease?.owner ?? "", token, expiresAt },
+      updatedAt: new Date(now).toISOString(),
+    }));
+    await this.queue.extend(id, readyAt);
     return job;
   }
 
   async succeed(id: string, token: string, outcome: { exitCode: number; isolation: IsolationMode }): Promise<JobRecord> {
     const now = this.clock();
-    const job = await this.mutateOwned(id, token, (current) => ({
-      ...current,
-      status: "succeeded",
-      lease: null,
-      exitCode: outcome.exitCode,
-      isolation: outcome.isolation,
-      lastError: null,
-      updatedAt: new Date(now).toISOString(),
-    }));
-    await this.objects.delete(this.bucket, queueKey(id));
+    const cached = this.owned.get(id);
+    if (cached?.job.status === "running" && cached.job.lease?.token === token) {
+      const next: JobRecord = {
+        ...cached.job,
+        status: "succeeded",
+        lease: null,
+        queueKey: null,
+        exitCode: outcome.exitCode,
+        isolation: outcome.isolation,
+        lastError: null,
+        updatedAt: new Date(now).toISOString(),
+      };
+      try {
+        await this.putJson(recordKey(id), next, { ifMatch: cached.etag });
+        this.owned.delete(id);
+        await this.queue.ack(id);
+        await this.objects.delete(this.bucket, next.errorKey);
+        await this.putAttempt(next, "succeeded", null);
+        return next;
+      } catch (err) {
+        if (!(err instanceof PreconditionFailed)) throw err;
+      }
+    }
+    let held: string | null = null;
+    const job = await this.mutateOwned(id, token, (current) => {
+      held = current.queueKey;
+      return {
+        ...current,
+        status: "succeeded",
+        lease: null,
+        queueKey: null,
+        exitCode: outcome.exitCode,
+        isolation: outcome.isolation,
+        lastError: null,
+        updatedAt: new Date(now).toISOString(),
+      };
+    });
+    this.owned.delete(id);
+    await this.queue.ack(id);
     await this.objects.delete(this.bucket, job.errorKey);
     await this.putAttempt(job, "succeeded", null);
     return job;
@@ -193,24 +267,28 @@ export class JobStore {
   async fail(id: string, token: string, outcome: { exitCode: number | null; isolation: IsolationMode; error: string }): Promise<JobRecord> {
     const now = this.clock();
     const error = outcome.error.slice(0, 2000);
-    const job = await this.mutateOwned(id, token, (current) => {
-      const giveUp = current.attempt >= current.maxAttempts;
-      return {
-        ...current,
-        status: giveUp ? "failed" : "queued",
-        lease: null,
-        exitCode: outcome.exitCode,
-        isolation: outcome.isolation,
-        lastError: error,
-        updatedAt: new Date(now).toISOString(),
-      };
-    });
+    const loaded = await this.readJson<JobRecord>(recordKey(id));
+    if (!loaded || loaded.value.status !== "running" || loaded.value.lease?.token !== token) {
+      throw new LeaseLost();
+    }
+    const giveUp = loaded.value.attempt >= loaded.value.maxAttempts;
+    const readyAt = now + this.retryDelayMs(loaded.value.attempt);
+    const job = await this.mutateOwned(id, token, (current) => ({
+      ...current,
+      status: giveUp ? "failed" : "queued",
+      lease: null,
+      queueKey: null,
+      exitCode: outcome.exitCode,
+      isolation: outcome.isolation,
+      lastError: error,
+      updatedAt: new Date(now).toISOString(),
+    }));
     await this.objects.put(this.bucket, job.errorKey, Buffer.from(error));
     await this.putAttempt(job, job.status === "failed" ? "failed" : "queued", error);
-    if (job.status === "failed") {
-      await this.objects.delete(this.bucket, queueKey(id));
-    } else {
-      await this.putJson(queueKey(id), { readyAt: now + this.retryDelayMs(job.attempt) } satisfies QueueMarker);
+    await this.queue.ack(id);
+    if (!giveUp) {
+      const etag = this.owned.get(id)?.etag ?? "";
+      await this.queue.push({ id, job, etag, kind: "slice", readyAt }, now);
     }
     return job;
   }
@@ -225,10 +303,11 @@ export class JobStore {
         ...loaded.value,
         status: "cancelled",
         lease: null,
+        queueKey: null,
         updatedAt: new Date(now).toISOString(),
       };
       if (await this.cas(loaded, next)) {
-        await this.objects.delete(this.bucket, queueKey(id));
+        await this.queue.ack(id);
         return next;
       }
     }
@@ -270,8 +349,179 @@ export class JobStore {
 
   private async ensureQueued(job: JobRecord): Promise<void> {
     if (job.status !== "queued") return;
-    const marker = await this.readJson<QueueMarker>(queueKey(job.id));
-    if (!marker) await this.putJson(queueKey(job.id), { readyAt: this.clock() } satisfies QueueMarker);
+    const loaded = await this.readJson<JobRecord>(recordKey(job.id));
+    if (!loaded || loaded.value.status !== "queued") return;
+    const now = this.clock();
+    await this.queue.push(
+      { id: job.id, job: loaded.value, etag: loaded.etag, kind: "wakeup", readyAt: now },
+      now,
+    );
+  }
+
+  private async heads(prefix: string, maxKeys = 1, startAfter?: string): Promise<string[]> {
+    const page = await this.objects.list(this.bucket, prefix, { maxKeys, startAfter });
+    return page.keys;
+  }
+
+  private async loadTdq(): Promise<TdqOffsets> {
+    const loaded = await this.readJson<TdqOffsets>(TDQ_KEY);
+    if (loaded) return { tsOff: loaded.value.tsOff, tsDeqOff: loaded.value.tsDeqOff };
+    const fresh = { tsOff: 0, tsDeqOff: 0 };
+    try {
+      await this.putJson(TDQ_KEY, fresh, { ifNoneMatch: "*" });
+    } catch (err) {
+      if (!(err instanceof PreconditionFailed)) throw err;
+      const raced = await this.readJson<TdqOffsets>(TDQ_KEY);
+      if (raced) return { tsOff: raced.value.tsOff, tsDeqOff: raced.value.tsDeqOff };
+    }
+    return fresh;
+  }
+
+  private async tickRound(): Promise<TdqOffsets> {
+    const loaded = await this.readJson<TdqOffsets & Record<string, unknown>>(TDQ_KEY);
+    const current: TdqOffsets = loaded
+      ? { tsOff: loaded.value.tsOff, tsDeqOff: loaded.value.tsDeqOff }
+      : await this.loadTdq();
+    const moved = tickInsertOffset(current);
+    if (moved.tsOff === current.tsOff && moved.tsDeqOff === current.tsDeqOff) return current;
+    let deq = current.tsDeqOff;
+    while (deq !== moved.tsOff) {
+      const occupied = await this.heads(`queue/ts/${String(deq).padStart(3, "0")}/`, 1);
+      if (occupied.length > 0) break;
+      deq = (deq + 1) % RQ_TS_POL_MODULO;
+    }
+    const next = { tsOff: moved.tsOff, tsDeqOff: deq };
+    if (loaded) {
+      try {
+        await this.putJson(TDQ_KEY, next, { ifMatch: loaded.etag });
+      } catch (err) {
+        if (!(err instanceof PreconditionFailed)) throw err;
+      }
+    } else {
+      await this.putJson(TDQ_KEY, next);
+    }
+    return next;
+  }
+
+  private async wakeOne(now: number): Promise<void> {
+    const [key] = await this.heads("queue/sleep/", 1);
+    if (!key) return;
+    const readyAt = sleepReadyAt(key);
+    if (readyAt === null || readyAt > now) return;
+    const id = jobIdFromQueueKey(key);
+    const loaded = await this.readJson<JobRecord>(recordKey(id)).catch((err: unknown) => {
+      if (err instanceof StorageError) return undefined;
+      throw err;
+    });
+    if (loaded === undefined) return;
+    if (!loaded || isTerminal(loaded.value.status)) {
+      await this.objects.delete(this.bucket, key);
+      return;
+    }
+    if (!claimable(loaded.value, now) && loaded.value.status !== "queued") return;
+    const runKey = queueObjectKey(wakeupPriority(), now, id, await this.loadTdq(), false);
+    await this.putJson(runKey, { readyAt: now } satisfies QueueMarker);
+    const won = await this.cas(loaded, {
+      ...loaded.value,
+      queueKey: runKey,
+      updatedAt: new Date(now).toISOString(),
+    });
+    if (!won) {
+      await this.objects.delete(this.bucket, runKey);
+      return;
+    }
+    if (key !== runKey) await this.objects.delete(this.bucket, key);
+  }
+
+  private async choose(skip?: string): Promise<string | null> {
+    const rtAfter = skip?.startsWith("queue/rt/") ? skip : undefined;
+    const rt = await this.heads("queue/rt/", 1, rtAfter);
+    if (rt[0]) return rt[0];
+    if (!skip?.startsWith("queue/ts/") && !skip?.startsWith("queue/idle/") && !skip?.startsWith("queue/job")) {
+      const ts = await this.chooseTimeshare();
+      if (ts) return ts;
+    } else if (skip.startsWith("queue/ts/")) {
+      const ts = await this.heads("queue/ts/", 1, skip);
+      if (ts[0]) return ts[0];
+    }
+    const idleAfter = skip?.startsWith("queue/idle/") ? skip : undefined;
+    const idle = await this.heads("queue/idle/", 1, idleAfter);
+    if (idle[0]) return idle[0];
+    const legacyAfter = skip?.startsWith("queue/job") ? skip : undefined;
+    const legacy = await this.heads("queue/job", 1, legacyAfter);
+    const key = legacy[0];
+    if (key && !key.slice("queue/".length).includes("/")) return key;
+    return null;
+  }
+
+  private async chooseTimeshare(): Promise<string | null> {
+    const tdq = await this.loadTdq();
+    const onward = await this.heads("queue/ts/", 1, timeshareStartAfter(tdq.tsDeqOff));
+    if (onward[0]) return onward[0];
+    if (tdq.tsDeqOff === 0) return null;
+    const wrapped = await this.heads("queue/ts/", 1);
+    return wrapped[0] ?? null;
+  }
+
+  private async take(key: string, workerId: string, now: number): Promise<{ job: JobRecord; token: string } | "skip" | null> {
+    const jobId = jobIdFromQueueKey(key);
+    if (!jobId) return "skip";
+    if (!key.slice("queue/".length).includes("/")) {
+      const marker = await this.readJson<QueueMarker>(key).catch((err: unknown) => {
+        if (err instanceof StorageError) return undefined;
+        throw err;
+      });
+      if (marker === undefined) return "skip";
+      if (marker && marker.value.readyAt > now) return "skip";
+    }
+    const loaded = await this.readJson<JobRecord>(recordKey(jobId)).catch((err: unknown) => {
+      if (err instanceof StorageError) return undefined;
+      throw err;
+    });
+    if (loaded === undefined) return "skip";
+    if (!loaded || isTerminal(loaded.value.status) || !claimable(loaded.value, now)) {
+      if (loaded) await this.objects.delete(this.bucket, key);
+      else await this.objects.delete(this.bucket, key);
+      return "skip";
+    }
+    const nextAttempt = loaded.value.attempt + 1;
+    if (nextAttempt > loaded.value.maxAttempts) {
+      await this.cas(loaded, {
+        ...loaded.value,
+        status: "failed",
+        lease: null,
+        queueKey: null,
+        lastError: loaded.value.lastError ?? "超过最大重试次数",
+        updatedAt: new Date(now).toISOString(),
+      });
+      await this.objects.delete(this.bucket, key);
+      return "skip";
+    }
+    const token = randomBytes(16).toString("hex");
+    const expiresAt = new Date(now + loaded.value.visibilityTimeoutSec * 1000).toISOString();
+    const readyAt = Date.parse(expiresAt);
+    const sleepKey = sleepObjectKey(readyAt, jobId);
+    await this.putJson(sleepKey, { readyAt } satisfies QueueMarker);
+    const next: JobRecord = {
+      ...loaded.value,
+      status: "running",
+      attempt: nextAttempt,
+      lease: { owner: workerId, token, expiresAt },
+      queueKey: sleepKey,
+      updatedAt: new Date(now).toISOString(),
+    };
+    const won = await this.cas(loaded, next);
+    if (!won) {
+      await this.objects.delete(this.bucket, sleepKey);
+      return "skip";
+    }
+    if (key !== sleepKey) await this.objects.delete(this.bucket, key);
+    return { job: next, token };
+  }
+
+  private async dropQueue(key: string | null, id: string): Promise<void> {
+    if (key) await this.objects.delete(this.bucket, key);
+    await this.objects.delete(this.bucket, legacyQueueKey(id));
   }
 
   private async mutateOwned(id: string, token: string, mutate: (job: JobRecord) => JobRecord): Promise<JobRecord> {
@@ -288,7 +538,8 @@ export class JobStore {
 
   private async cas(loaded: { value: JobRecord; etag: string }, next: JobRecord): Promise<boolean> {
     try {
-      await this.putJson(recordKey(loaded.value.id), next, { ifMatch: loaded.etag });
+      const etag = await this.putJson(recordKey(loaded.value.id), next, { ifMatch: loaded.etag });
+      this.owned.set(next.id, { etag, job: next });
       return true;
     } catch (err) {
       if (err instanceof PreconditionFailed) return false;
@@ -351,6 +602,7 @@ function newRecord(id: string, input: SubmitInput, now: number): JobRecord {
     logKey: `jobs/${id}/log`,
     resultKey: `jobs/${id}/result`,
     errorKey: `jobs/${id}/error`,
+    queueKey: null,
   };
 }
 
@@ -366,6 +618,8 @@ function payloadKey(id: string): string {
   return `jobs/${id}/payload`;
 }
 
-function queueKey(id: string): string {
+const TDQ_KEY = "queue/meta/tdq.json";
+
+function legacyQueueKey(id: string): string {
   return `queue/${id}`;
 }
