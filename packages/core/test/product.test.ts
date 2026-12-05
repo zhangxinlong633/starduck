@@ -95,6 +95,24 @@ describe("产品缺口", () => {
     expect((await jobs.claim("w"))?.job.shell).toBe("echo tick");
   });
 
+  it("工作日定时跳过周六", async () => {
+    const { jobs, cron } = await harness();
+    await jobs.open();
+    await cron.save({
+      schema: 1,
+      id: "week",
+      intervalSec: 86400,
+      shell: "echo day",
+      command: null,
+      program: null,
+      lastRunAt: 0,
+      dailyAt: "09:00",
+      weekdays: true,
+    });
+    expect(await cron.tick(Date.parse("2026-12-05T09:00:00.000Z"), jobs)).toBe(0);
+    expect(await cron.tick(Date.parse("2026-12-07T09:00:00.000Z"), jobs)).toBe(1);
+  });
+
   it("排空后不再领取，过期记录可以被清掉", async () => {
     const { jobs } = await harness();
     await jobs.open();

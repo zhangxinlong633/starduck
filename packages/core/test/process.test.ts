@@ -1,3 +1,6 @@
+import { rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "bun:test";
 import { JobStore } from "../src/coord/store.js";
 import { ProcessIsolate } from "../src/isolate/process.js";
@@ -23,6 +26,35 @@ function input(over: Partial<SubmitInput> = {}): SubmitInput {
 }
 
 describe("fork 执行", () => {
+  it("macOS 沙箱不能把文件写到任务目录外面", async () => {
+    if (process.platform !== "darwin") return;
+    const outside = path.join(tmpdir(), `stardust-sandbox-escape-${process.pid}`);
+    const homeFile = path.join(homedir(), `.stardust-sandbox-secret-${process.pid}`);
+    await writeFile(homeFile, "secret-token");
+    const jobs = new JobStore({ objects: new MemoryObjectStore(), bucket: "stardust", retryDelayMs: () => 0 });
+    await jobs.open();
+    const created = await jobs.submit(input({
+      idempotencyKey: "sandbox",
+      shell: `echo ok; echo pwned > ${JSON.stringify(outside)}; cat ${JSON.stringify(homeFile)}`,
+    }));
+    await runWorker({
+      jobs,
+      isolate: new ProcessIsolate(),
+      workerId: "sandbox",
+      pollMs: 10,
+      signal: new AbortController().signal,
+      once: true,
+    });
+    const job = await jobs.get(created.job.id);
+    const log = (await jobs.readText(job!.logKey)) ?? "";
+    expect(log).toContain("沙箱 seatbelt");
+    expect(log).toContain("Operation not permitted");
+    expect(log).not.toContain("secret-token");
+    await expect(Bun.file(outside).exists()).resolves.toBe(false);
+    await rm(homeFile, { force: true });
+    await rm(outside, { force: true });
+  });
+
   it("echo 星际尘埃 的标准输出和退出码写回对象", async () => {
     const jobs = new JobStore({ objects: new MemoryObjectStore(), bucket: "stardust", retryDelayMs: () => 0 });
     await jobs.open();

@@ -27,7 +27,7 @@ Nest 不执行命令。它读写桶里的记录。worker 另开进程领取。MC
 | `jobs/{id}/record.json` | 任务。更新带 `If-Match` |
 | `jobs/{id}/log` `result` `error` | 日志、结果、错误 |
 | `jobs/{id}/attempts/{n}.json` | 每一轮 |
-| `queue/{id}` | 可见时间 |
+| `queue/snapshot/{nodeId}.json` | 内存队列的快照。领取在 worker 内存里，不靠 `queue/{id}` |
 | `idempotency/{sha256}` | 幂等。`If-None-Match: *` |
 | `bin/<name>/manifest.json` | 当前版本指针 |
 | `bin/<name>/releases/<version>/` | manifest、artifact、config |
@@ -40,6 +40,6 @@ ETag 是 s3dfs 的 CRC32，原样拿回来再送回去。
 
 ## 进程
 
-隔离只有 `process`。worker 把程序拉进 `STARDUST_CACHE`，按 sha256 缓存，然后 fork。`shell` 是 `/bin/sh -c`。`command` 是数组 exec。子进程不是沙箱，没有 cgroup。
+隔离方式记成 `process`。worker 把程序拉进 `STARDUST_CACHE`，按 sha256 缓存，然后 fork。`shell` 是 `/bin/sh -c`。`command` 是数组 exec。macOS 上在 exec 之前套 Seatbelt：家目录不能读，任务目录以外不能写。Linux 上还是普通进程，可以加 `prlimit`，没有 cgroup。
 
 NeoAgent 示例登记为 `bin/neo`。任务级 `llmBaseUrl`、`llmModel`、`llmApiKey` 写进这一次的 `NEO_CONFIG`。占位密钥丢掉。接口和 MCP 的返回里没有 `apiKey`。

@@ -19,10 +19,16 @@ export type Connected = {
 
 export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise<Connected> {
   const cfg = loadConfig(env);
+  if (env.STARDUST_REQUIRE_S3DFS === "1" && !cfg.token) {
+    throw new Error("生产模式要设置 STARDUST_TOKEN");
+  }
+  if (env.STARDUST_REQUIRE_S3DFS === "1" && cfg.queueListen && cfg.queueHost === "0.0.0.0") {
+    throw new Error("生产模式要设置 STARDUST_QUEUE_HOST 为本机内网地址");
+  }
   const connected = await connectStore(cfg, env);
   let queue: ChordQueue | undefined;
   if (cfg.queuePeers.length > 0) {
-    queue = new ChordQueue(cfg.queuePeers, cfg.nodeId);
+    queue = new ChordQueue(cfg.queuePeers, cfg.nodeId, undefined, cfg.token);
     if (cfg.queueListen) await queue.listen(cfg.queuePort, cfg.queueHost);
   }
   const jobs = new JobStore({
@@ -32,6 +38,7 @@ export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise
     quota: cfg.quota,
     ratePerMin: cfg.ratePerMin,
     labels: cfg.labels,
+    callbackAllow: cfg.callbackAllow,
   });
   const catalog = new Catalog(connected.store, cfg.bucket);
   const cron = new CronStore(connected.store, cfg.bucket);
@@ -40,7 +47,14 @@ export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise
     const restored = await jobs.restoreQueue();
     if (restored > 0) console.log(`从 s3dfs 恢复了 ${restored} 个队列任务`);
   }
-  return { cfg, jobs, catalog, cron, endpoint: connected.endpoint, fallback: connected.fallback };
+  return {
+    cfg,
+    jobs,
+    catalog,
+    cron,
+    endpoint: connected.endpoint,
+    fallback: connected.fallback || env.STARDUST_EPHEMERAL === "1",
+  };
 }
 
 export async function seedSample(catalog: Catalog, log: (line: string) => void = console.error): Promise<void> {
@@ -70,11 +84,29 @@ export async function connectStore(cfg: Config, env: NodeJS.ProcessEnv = process
   return { store: client(fixture.url), endpoint: fixture.url, fallback: true };
 }
 
-async function reachable(endpoint: string): Promise<boolean> {
+export type S3Probe = { ok: boolean; ms: number; indexOk: boolean | null };
+
+/** 健康检查可能要拼很大的丢失列表。进程有响应就算连上；只有 indexOk 明确为 false 才算索引不可用。 */
+export async function probeS3dfs(endpoint: string, timeoutMs = 8000): Promise<S3Probe> {
+  const started = Date.now();
   try {
-    await fetch(`${endpoint}/_s3dfs/health`, { signal: AbortSignal.timeout(1500) });
-    return true;
+    const res = await fetch(`${endpoint.replace(/\/$/, "")}/_s3dfs/health`, { signal: AbortSignal.timeout(timeoutMs) });
+    const ms = Date.now() - started;
+    if (res.status !== 503) return { ok: true, ms, indexOk: null };
+    let indexOk: boolean | null = null;
+    try {
+      const body = (await res.json()) as { indexOk?: boolean };
+      if (body.indexOk === true) indexOk = true;
+      else if (body.indexOk === false) indexOk = false;
+    } catch {
+      indexOk = null;
+    }
+    return { ok: indexOk !== false, ms, indexOk };
   } catch {
-    return false;
+    return { ok: false, ms: Date.now() - started, indexOk: null };
   }
+}
+
+async function reachable(endpoint: string): Promise<boolean> {
+  return (await probeS3dfs(endpoint)).ok;
 }

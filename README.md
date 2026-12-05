@@ -34,6 +34,11 @@ Not provided yet: multi-tenant auth, quotas, a sandbox, cgroup limits, log appen
 | [For agents](docs/agent.md) | An agent that will submit or inspect jobs | Which tool to call, and what is still there on another machine |
 | [MCP](docs/mcp.md) | Someone connecting an agent client | How to start the server and wire Cursor |
 | [Deploy](docs/deploy.md) | Someone running one machine | systemd and Docker, and how the process talks to s3dfs |
+| [Testing](docs/testing.md) | Someone deciding if this round can ship | What the tests cover, and what they still miss |
+| [Business](docs/business.md) | Someone running real work on it | What it can promise, and what it cannot |
+| [Security](docs/security.md) | Someone deciding if it can sit on a production network | Where the boundary is, and what is still open |
+| [Product](docs/product.md) | Someone deciding if the console is ready to hand to people | Where the pages fail to explain the work |
+| [Interface](docs/ui.md) | Someone changing the console | Where the layout and controls get in the way |
 | [Todo](docs/todo.md) | Someone scheduling work | Items that are still open |
 
 ## One job

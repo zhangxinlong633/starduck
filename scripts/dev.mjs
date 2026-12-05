@@ -23,6 +23,7 @@ if (process.env.STARDUST_REQUIRE_S3DFS === "1") {
       region: process.env.S3DFS_REGION ?? "us-east-1",
     });
     env.S3DFS_API_URL = fixture.url;
+    env.STARDUST_EPHEMERAL = "1";
     console.log(`连不上 ${endpoint}。已在本机起了同协议的临时 API ${fixture.url}，只供演示。`);
   }
 }

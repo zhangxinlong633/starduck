@@ -1,7 +1,7 @@
 export { handleRequest, createApp, type AppDeps, type Incoming, type HttpResult } from "./api/server.js";
 export { publicJob, redactConfigText } from "./api/public.js";
 export { parseSubmit } from "./api/validate.js";
-export { openRuntime, seedSample, connectStore, type Connected } from "./boot.js";
+export { openRuntime, seedSample, connectStore, probeS3dfs, type Connected, type S3Probe } from "./boot.js";
 export { loadConfig, type Config } from "./config.js";
 export { Catalog } from "./coord/catalog.js";
 export { JobStore } from "./coord/store.js";

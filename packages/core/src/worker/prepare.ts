@@ -15,7 +15,7 @@ export type PreparedRun = {
   command: string[] | null;
   env: Record<string, string>;
   workspace: string;
-  sync: () => Promise<void>;
+  sync: () => Promise<string[]>;
   cleanup: () => Promise<void>;
 };
 
@@ -95,8 +95,10 @@ export async function prepareRun(opts: {
     env,
     workspace,
     sync: async () => {
-      if (sharedPrefix) await uploadDir(opts.catalog, dataDir, sharedPrefix, opts.job.id);
+      const conflicts: string[] = [];
+      if (sharedPrefix) conflicts.push(...(await uploadDir(opts.catalog, dataDir, sharedPrefix, opts.job.id)));
       await uploadDir(opts.catalog, jobDir, `data/jobs/${opts.job.id}/`);
+      return conflicts;
     },
     cleanup: () => rm(workspace, { recursive: true, force: true }),
   };
@@ -165,7 +167,8 @@ async function downloadPrefix(catalog: Catalog, prefix: string, dest: string): P
   }
 }
 
-async function uploadDir(catalog: Catalog, dir: string, prefix: string, mergeJobId?: string): Promise<void> {
+async function uploadDir(catalog: Catalog, dir: string, prefix: string, mergeJobId?: string): Promise<string[]> {
+  const conflicts: string[] = [];
   const files = await walkFiles(dir);
   for (const file of files) {
     const rel = path.relative(dir, file).split(path.sep).join("/");
@@ -176,8 +179,13 @@ async function uploadDir(catalog: Catalog, dir: string, prefix: string, mergeJob
       continue;
     }
     const created = await catalog.putDataNew(`${prefix}${rel}`, body);
-    if (!created) await catalog.putData(`${prefix}conflicts/${mergeJobId}/${rel}`, body);
+    if (!created) {
+      const key = `${prefix}conflicts/${mergeJobId}/${rel}`;
+      await catalog.putData(key, body);
+      conflicts.push(key);
+    }
   }
+  return conflicts;
 }
 
 async function walkFiles(dir: string): Promise<string[]> {

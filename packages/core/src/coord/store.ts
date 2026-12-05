@@ -22,6 +22,7 @@ import {
   type QueueMarker,
   type SubmitInput,
 } from "../model.js";
+import { assertCallbackUrl } from "./callback.js";
 import { ChordQueue } from "../queue/chord.js";
 import { MemoryRunQueue, type QueueItem, type RunQueue } from "../queue/memory.js";
 import type { ObjectStore } from "../s3/store.js";
@@ -37,6 +38,7 @@ export type JobStoreOptions = {
   quota?: number;
   ratePerMin?: number;
   labels?: string[] | null;
+  callbackAllow?: string[];
 };
 
 const defaultRetryDelay = (attempt: number) => Math.min(30_000, 1000 * 2 ** Math.max(0, attempt - 1));
@@ -54,8 +56,7 @@ export class JobStore {
   private quota: number;
   private ratePerMin: number;
   private workerLabels: string[] | null;
-  private rateHits = new Map<string, number[]>();
-
+  private callbackAllow: string[];
   constructor(opts: JobStoreOptions) {
     this.objects = opts.objects;
     this.bucket = opts.bucket;
@@ -65,6 +66,7 @@ export class JobStore {
     this.quota = Math.max(0, opts.quota ?? 0);
     this.ratePerMin = Math.max(0, opts.ratePerMin ?? 0);
     this.workerLabels = opts.labels ?? null;
+    this.callbackAllow = opts.callbackAllow ?? [];
     this.queue.labels = this.workerLabels;
   }
 
@@ -82,9 +84,19 @@ export class JobStore {
     return this.queue.restore(this.objects, this.bucket, this.clock());
   }
 
+  async queueDepth(): Promise<{ depth: number; leased: number; unreachable: string[] }> {
+    if (isChord(this.queue)) return this.queue.depth();
+    if (this.queue instanceof MemoryRunQueue) {
+      const items = await this.queue.entries();
+      return { depth: items.length, leased: items.filter((item) => item.held).length, unreachable: [] };
+    }
+    return { depth: 0, leased: 0, unreachable: [] };
+  }
+
   async submit(input: SubmitInput): Promise<{ job: JobRecord; created: boolean }> {
     const now = this.clock();
-    this.hitRate(input.caller?.trim() || "*");
+    if (input.callbackUrl) await assertCallbackUrl(input.callbackUrl, this.callbackAllow);
+    await this.hitRate(input.caller?.trim() || "*");
     const idempotencyKey = idempotencyObjectKey(input.idempotencyKey);
     let jobId = newJobId(now);
     let createdSlot = false;
@@ -117,6 +129,8 @@ export class JobStore {
       await this.objects.put(this.bucket, payloadKey(jobId), Buffer.from(input.payloadText));
     }
     const record = newRecord(jobId, input, now);
+    const apiKey = record.llm?.apiKey ?? null;
+    if (record.llm?.apiKey) record.llm = { ...record.llm, apiKey: null };
     let etag: string;
     try {
       etag = await this.putJson(recordKey(jobId), record, { ifNoneMatch: "*" });
@@ -130,6 +144,16 @@ export class JobStore {
       throw err;
     }
     this.owned.set(jobId, { etag, job: record });
+    if (apiKey) await this.putJson(secretKey(jobId), { apiKey });
+    await this.putJson(`audit/${jobId}.json`, {
+      schema: 1,
+      id: jobId,
+      caller: record.caller,
+      at: record.createdAt,
+      shell: record.shell,
+      command: record.command,
+      program: record.program,
+    });
     await this.charge(record.caller);
     const deps = await this.dependencyGate(record);
     if (deps === "wait" || deps === "failed") return { job: await this.get(jobId) ?? record, created: createdSlot };
@@ -141,6 +165,18 @@ export class JobStore {
   async get(id: string): Promise<JobRecord | null> {
     const loaded = await this.readJson<JobRecord>(recordKey(id));
     return loaded?.value ?? null;
+  }
+
+  async counts(): Promise<Record<JobRecord["status"], number>> {
+    const counts: Record<JobRecord["status"], number> = { queued: 0, running: 0, succeeded: 0, failed: 0, cancelled: 0 };
+    const keys = await this.listKeys("jobs/");
+    for (const key of keys) {
+      if (!key.endsWith("/record.json")) continue;
+      const loaded = await this.readJson<JobRecord>(key);
+      if (!loaded) continue;
+      counts[loaded.value.status] += 1;
+    }
+    return counts;
   }
 
   async list(opts?: { status?: JobRecord["status"]; program?: string; limit?: number }): Promise<JobRecord[]> {
@@ -385,13 +421,45 @@ export class JobStore {
     await this.putJson(`jobs/${job.id}/attempts/${job.attempt}.json`, row);
   }
 
-  private hitRate(caller: string): void {
+  private async hitRate(caller: string): Promise<void> {
     if (this.ratePerMin <= 0) return;
+    const minute = Math.floor(this.clock() / 60_000);
+    const key = `rate/${caller}/${minute}`;
+    for (let i = 0; i < 5; i += 1) {
+      const current = await this.readJson<{ n: number }>(key);
+      const n = current?.value.n ?? 0;
+      if (n >= this.ratePerMin) throw new HttpError(429, "超过提交速率");
+      try {
+        await this.putJson(key, { n: n + 1 }, current ? { ifMatch: current.etag } : { ifNoneMatch: "*" });
+        return;
+      } catch (err) {
+        if (!(err instanceof PreconditionFailed)) throw err;
+      }
+    }
+    throw new HttpError(429, "速率忙，请再试");
+  }
+
+  async secretFor(id: string): Promise<string | null> {
+    const loaded = await this.readJson<{ apiKey?: string }>(secretKey(id));
+    return loaded?.value.apiKey || null;
+  }
+
+  async rememberConflicts(id: string, token: string, conflicts: string[]): Promise<void> {
+    if (conflicts.length === 0) return;
+    await this.mutateOwned(id, token, (current) => ({ ...current, conflicts }));
+  }
+
+  async postpone(id: string, token: string, delayMs: number): Promise<void> {
     const now = this.clock();
-    const hits = (this.rateHits.get(caller) ?? []).filter((at) => now - at < 60_000);
-    if (hits.length >= this.ratePerMin) throw new HttpError(429, "超过提交速率");
-    hits.push(now);
-    this.rateHits.set(caller, hits);
+    const job = await this.mutateOwned(id, token, (current) => ({
+      ...current,
+      status: "queued",
+      lease: null,
+      queueKey: null,
+      updatedAt: new Date(now).toISOString(),
+    }));
+    const etag = this.owned.get(id)?.etag ?? "";
+    await this.queue.push({ id, job, etag, kind: "wakeup", readyAt: now + delayMs, priority: job.priority, label: job.label }, now);
   }
 
   private async charge(caller: string | null): Promise<void> {
@@ -446,6 +514,7 @@ export class JobStore {
   }
 
   private async finish(job: JobRecord, now: number): Promise<void> {
+    await this.objects.delete(this.bucket, secretKey(job.id));
     await this.release(job.caller);
     if (job.status === "succeeded") await this.releaseDependents(job.id, now);
     if (job.status === "failed") await this.failDependents(job.id);
@@ -803,6 +872,10 @@ function newRecord(id: string, input: SubmitInput, now: number): JobRecord {
 
 export function idempotencyObjectKey(key: string): string {
   return `idempotency/${createHash("sha256").update(key).digest("hex")}`;
+}
+
+function secretKey(id: string): string {
+  return `jobs/${id}/secret.json`;
 }
 
 function recordKey(id: string): string {

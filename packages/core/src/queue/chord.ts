@@ -49,6 +49,8 @@ export function policyFor(kind: QueueKind): QueuePolicy {
  * 队列在尘埃进程的内存里。Chord 只决定 ule/rt、ule/ts、ule/idle 落在哪一台。
  * 副本在后继上。本机是主键时直接改内存，否则发到后继。
  */
+const POLICIES = ["ule/rt", "ule/ts", "ule/idle"] as const;
+
 export class ChordQueue {
   labels: string[] | null = null;
   private server: ReturnType<typeof createServer> | null = null;
@@ -58,6 +60,7 @@ export class ChordQueue {
     private peers: QueuePeer[],
     private selfId: string,
     private local = new MemoryRunQueue(),
+    private token = "",
   ) {}
 
   async listen(port: number, host = "0.0.0.0"): Promise<void> {
@@ -86,18 +89,68 @@ export class ChordQueue {
 
   async pop(now: number): Promise<QueueItem | null> {
     const labels = this.labels;
-    for (const policy of ["ule/rt", "ule/ts", "ule/idle"] as const) {
+    for (const policy of POLICIES) {
+      let body: { item?: QueueItem | null } | null = null;
       try {
-        const body = (await this.send(policy, "pop", { now, policy, labels })) as { item?: QueueItem | null };
-        if (body?.item) return body.item;
+        body = (await this.send(policy, "pop", { now, policy, labels })) as { item?: QueueItem | null };
       } catch {
-        const replica = replicaOf(this.peers, policy);
-        if (!replica) continue;
-        const body = (await this.post(replica, "pop", { now, policy })) as { item?: QueueItem | null };
-        if (body?.item) return body.item;
+        body = await this.popFromReplica(policy, now, labels);
       }
+      if (body?.item) return body.item;
     }
     return null;
+  }
+
+  /** 主键不在时，从后继把还没领走的任务拿回来。 */
+  async adoptFromReplica(now: number): Promise<number> {
+    if (!this.listening) return 0;
+    const have = new Set((await this.local.entries()).map((item) => item.id));
+    let adopted = 0;
+    for (const policy of POLICIES) {
+      if (!this.owns(policy)) continue;
+      const replica = replicaOf(this.peers, policy);
+      if (!replica) continue;
+      try {
+        const body = (await this.post(replica, "export", { policy }, true)) as { items?: QueueItem[] };
+        for (const item of body.items ?? []) {
+          if (have.has(item.id)) continue;
+          await this.local.push(item, now);
+          have.add(item.id);
+          adopted += 1;
+        }
+      } catch {
+        // 后继不在时只靠快照。
+      }
+    }
+    return adopted;
+  }
+
+  async depth(): Promise<{ depth: number; leased: number; unreachable: string[] }> {
+    let depth = 0;
+    let leased = 0;
+    const unreachable: string[] = [];
+    for (const policy of POLICIES) {
+      const owner = successor(this.peers, policy);
+      try {
+        const body = this.owns(policy)
+          ? await this.localDepth(policy)
+          : ((await this.post(owner, "depth", { policy })) as { depth: number; leased: number });
+        depth += body.depth ?? 0;
+        leased += body.leased ?? 0;
+      } catch {
+        unreachable.push(owner.id);
+        const replica = replicaOf(this.peers, policy);
+        if (!replica) continue;
+        try {
+          const body = (await this.post(replica, "depth", { policy }, true)) as { depth: number; leased: number };
+          depth += body.depth ?? 0;
+          leased += body.leased ?? 0;
+        } catch {
+          // 主键和后继都不在。
+        }
+      }
+    }
+    return { depth, leased, unreachable };
   }
 
   async nack(item: QueueItem): Promise<void> {
@@ -151,6 +204,10 @@ export class ChordQueue {
       let etag = loaded.etag;
       if (job.status === "succeeded" || job.status === "failed" || job.status === "cancelled") continue;
       if (job.status === "running") {
+        const owner = job.lease?.owner ?? "";
+        const mine = owner === this.selfId || owner.startsWith(`${this.selfId}-`);
+        const expires = Date.parse(job.lease?.expiresAt ?? "");
+        if (!mine && Number.isFinite(expires) && expires > now) continue;
         const queued: JobRecord = {
           ...job,
           status: "queued",
@@ -173,11 +230,16 @@ export class ChordQueue {
       await this.push({ id: saved.id, job, etag, kind: saved.kind, readyAt }, now);
       restored += 1;
     }
-    return restored;
+    return restored + (await this.adoptFromReplica(now));
   }
 
   private owns(policy: QueuePolicy): boolean {
     return this.listening && successor(this.peers, policy).id === this.selfId;
+  }
+
+  private allow(req: IncomingMessage): boolean {
+    if (!this.token) return true;
+    return sameToken(queueToken(req), this.token);
   }
 
   private async send(policy: QueuePolicy, op: string, payload: unknown, replicaOnly = false): Promise<unknown> {
@@ -187,10 +249,40 @@ export class ChordQueue {
     }
     if (this.owns(policy)) {
       const result = await this.apply(op, payload);
-      if (op !== "pop") await this.copy(policy, op, payload);
+      await this.replicate(policy, op, payload, result);
       return result;
     }
     return this.post(successor(this.peers, policy), op, payload);
+  }
+
+  private async replicate(policy: QueuePolicy, op: string, payload: unknown, result: unknown): Promise<void> {
+    if (op === "depth" || op === "export") return;
+    if (op === "pop") {
+      const item = (result as { item?: QueueItem | null })?.item;
+      if (item) await this.copy(policy, "ack", { id: item.id, policy });
+      return;
+    }
+    await this.copy(policy, op, payload);
+  }
+
+  private async popFromReplica(
+    policy: QueuePolicy,
+    now: number,
+    labels: string[] | null,
+  ): Promise<{ item?: QueueItem | null } | null> {
+    const replica = replicaOf(this.peers, policy);
+    if (!replica) return null;
+    try {
+      return (await this.post(replica, "pop", { now, policy, labels }, true)) as { item?: QueueItem | null };
+    } catch {
+      return null;
+    }
+  }
+
+  private async localDepth(policy: QueuePolicy): Promise<{ depth: number; leased: number }> {
+    const items = await this.local.entries();
+    const rows = items.filter((item) => policyOf(item.kind) === policy);
+    return { depth: rows.length, leased: rows.filter((item) => item.held).length };
   }
 
   private async copy(policy: QueuePolicy, op: string, payload: unknown): Promise<void> {
@@ -232,11 +324,25 @@ export class ChordQueue {
       await this.local.extend(body.id, body.readyAt);
       return { ok: true };
     }
+    if (op === "depth" && body.policy) return this.localDepth(body.policy);
+    if (op === "export" && body.policy) {
+      const items = await this.local.entries();
+      return {
+        items: items
+          .filter((item) => !item.held && policyOf(item.kind) === body.policy)
+          .map(({ held: _held, ...item }) => item),
+      };
+    }
     return { ok: false };
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
+      if (!this.allow(req)) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "需要令牌" }));
+        return;
+      }
       const op = (req.url ?? "").replace(/^\/queue\//, "").split("?")[0] ?? "";
       const payload = await readBody(req);
       const copied = req.headers["x-stardust-queue-copy"] === "1";
@@ -248,7 +354,7 @@ export class ChordQueue {
         return;
       }
       const result = await this.apply(op, payload);
-      if (policy && !copied) await this.copy(policy, op, payload);
+      if (policy && !copied) await this.replicate(policy, op, payload, result);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(result ?? { ok: true }));
     } catch (err) {
@@ -262,6 +368,7 @@ export class ChordQueue {
       method: "POST",
       headers: {
         "content-type": "application/json",
+        ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
         ...(copy ? { "x-stardust-queue-copy": "1" } : {}),
       },
       body: JSON.stringify(payload),
@@ -269,6 +376,22 @@ export class ChordQueue {
     if (!res.ok) throw new Error(`队列 ${peer.id} ${op} ${res.status}`);
     return res.json();
   }
+}
+
+function queueToken(req: IncomingMessage): string {
+  const authorization = req.headers.authorization ?? "";
+  if (authorization.startsWith("Bearer ")) return authorization.slice("Bearer ".length);
+  const header = req.headers["x-stardust-token"];
+  return (Array.isArray(header) ? header[0] : header) ?? "";
+}
+
+function sameToken(given: string, expected: string): boolean {
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a[i]! ^ b[i]!;
+  return diff === 0;
 }
 
 function policyFrom(op: string, payload: unknown): QueuePolicy | null {

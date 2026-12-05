@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { probeS3dfs } from "../boot.js";
 import { HttpError } from "../errors.js";
 import { Catalog, PROGRAM_RUNTIMES, type ProgramKind, type ProgramRuntime } from "../coord/catalog.js";
 import type { CronStore } from "../coord/cron.js";
@@ -15,6 +16,8 @@ export type AppDeps = {
   bucket: string;
   endpoint: string;
   publicUrl: string;
+  /** 连不上 s3dfs 时用的临时存储。重启就没了。 */
+  fallback?: boolean;
   /** 空字符串表示开发模式，不检查调用方。 */
   token?: string;
   cron?: CronStore;
@@ -103,6 +106,7 @@ async function route(deps: AppDeps, req: Incoming): Promise<HttpResult> {
       note: deps.note,
       publicUrl: deps.publicUrl,
       auth: Boolean(deps.token),
+      fallback: Boolean(deps.fallback),
     });
   }
   if (!authorized(deps.token ?? "", req)) return json(401, { error: "需要令牌", code: "Unauthorized" });
@@ -156,7 +160,11 @@ async function route(deps: AppDeps, req: Incoming): Promise<HttpResult> {
     if (!found) return json(404, { error: "任务不存在", code: "NotFound" });
     return json(200, { job: publicJob(found) });
   }
-  if (method === "GET" && path === "/v1/workers") return json(200, { workers: await deps.catalog.workers() });
+  if (method === "GET" && path === "/v1/workers") {
+    const rows = await deps.catalog.workers();
+    const workers = await Promise.all(rows.map(async (row) => ({ ...row, drain: await deps.jobs.draining(row.id) })));
+    return json(200, { workers });
+  }
   const workerDrain = path.match(/^\/v1\/workers\/([^/]+)\/drain$/);
   if (workerDrain) {
     const id = decodeURIComponent(workerDrain[1] ?? "");
@@ -179,6 +187,10 @@ async function route(deps: AppDeps, req: Incoming): Promise<HttpResult> {
       if (!Number.isInteger(intervalSec) || intervalSec < 1 || intervalSec > 86_400) {
         return json(400, { error: "intervalSec 要是 1 到 86400 的整数", code: "BadRequest" });
       }
+      const dailyAt = typeof raw?.dailyAt === "string" ? raw.dailyAt : null;
+      if (dailyAt && !/^([01]\d|2[0-3]):[0-5]\d$/.test(dailyAt)) {
+        return json(400, { error: "dailyAt 要是 UTC 的 HH:MM", code: "BadRequest" });
+      }
       const cron = {
         schema: 1 as const,
         id,
@@ -187,6 +199,8 @@ async function route(deps: AppDeps, req: Incoming): Promise<HttpResult> {
         command: Array.isArray(raw?.command) ? raw.command.filter((item) => typeof item === "string") : null,
         program: typeof raw?.program === "string" ? raw.program : null,
         lastRunAt: 0,
+        dailyAt,
+        weekdays: raw?.weekdays === true,
       };
       if ([cron.shell, cron.command, cron.program].filter(Boolean).length !== 1) {
         return json(400, { error: "program、shell、command 要且只能给一个", code: "BadRequest" });
@@ -229,15 +243,32 @@ function safeEqual(given: string, expected: string): boolean {
   return timingSafeEqual(a, b);
 }
 
+let s3Cache: { at: number; endpoint: string; ok: boolean; ms: number } | null = null;
+
+async function s3Status(endpoint: string): Promise<{ ok: boolean; ms: number }> {
+  if (s3Cache && s3Cache.endpoint === endpoint && Date.now() - s3Cache.at < 15_000) return s3Cache;
+  const probe = await probeS3dfs(endpoint, 2000);
+  s3Cache = { at: Date.now(), endpoint, ok: probe.ok, ms: probe.ms };
+  return s3Cache;
+}
+
 async function overview(deps: AppDeps): Promise<HttpResult> {
-  const jobs = await deps.jobs.list({ limit: 200 });
-  const counts: Record<JobStatus, number> = { queued: 0, running: 0, succeeded: 0, failed: 0, cancelled: 0 };
-  for (const job of jobs) counts[job.status] += 1;
+  const counts = await deps.jobs.counts();
+  const jobs = await deps.jobs.list({ limit: 8 });
   const workers = await deps.catalog.workers();
   const programs = await deps.catalog.listPrograms();
+  const queue = await deps.jobs.queueDepth();
+  const s3dfs = await s3Status(deps.endpoint);
   return json(200, {
     counts,
-    workers: { total: workers.length, alive: workers.filter((row) => !row.stale).length },
+    workers: {
+      total: workers.length,
+      alive: workers.filter((row) => !row.stale).length,
+      claimFailures: workers.reduce((sum, row) => sum + (row.claimFailures ?? 0), 0),
+      restarts: workers.reduce((sum, row) => sum + (row.restarts ?? 0), 0),
+    },
+    queue,
+    s3dfs: { ok: s3dfs.ok, ms: s3dfs.ms },
     programs: programs.length,
     recent: jobs.slice(0, 8).map(publicJob),
   });
@@ -299,7 +330,12 @@ async function resubmit(deps: AppDeps, id: string, body: unknown): Promise<HttpR
     command: job.command,
     program: job.program,
     args: job.args,
-    llm: job.llm,
+    llm: job.llm ? { ...job.llm, apiKey: await deps.jobs.secretFor(job.id) } : null,
+    caller: job.caller,
+    callbackUrl: job.callbackUrl,
+    label: job.label,
+    memoryMaxMb: job.memoryMaxMb,
+    cpuMaxSec: job.cpuMaxSec,
     env: job.env,
     timeoutSec: job.timeoutSec,
     maxAttempts: job.maxAttempts,

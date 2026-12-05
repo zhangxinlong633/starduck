@@ -15,7 +15,7 @@ Agent 通过 [MCP](docs/mcp.md) 使用同一条队列。约定在 [给 Agent](do
 | 功能 | 现在做到哪 |
 | --- | --- |
 | 一份持久存储 | 任务、程序、数据和 KV 都在同一个 s3dfs 桶。协调用 `If-Match` 和 `If-None-Match` |
-| 领取、租约、重试 | worker 领取可见任务，持有租约，失败后退避重试。同一把幂等键返回原来的任务 |
+| 领取、租约、重试 | 队列在 worker 内存里，Chord 决定由哪一台保管。领取用任务记录上的 `If-Match`。失败后退避重试。同一把幂等键返回原来的任务 |
 | 进程 fork | `shell` 走 `/bin/sh -c`。`command` 直接 exec。`program` 先下载进缓存再 fork。隔离方式是 `process` |
 | 程序 | `bin/<name>` 放指针和按版本发布的包。示例程序是 NeoAgent |
 | 数据和 KV | `data/<name>/` 和 `data/jobs/<id>/` 跟着任务出去，再写回来。KV 对所有节点是同一份 |
@@ -23,7 +23,7 @@ Agent 通过 [MCP](docs/mcp.md) 使用同一条队列。约定在 [给 Agent](do
 | 可选调用方令牌 | `STARDUST_TOKEN` 为空就是不签名的开发模式。设了以后 `/v1` 要带 `Authorization: Bearer` 或 `x-stardust-token`。`/health` 仍然开放 |
 | MCP | 列出、提交、查询、取消、重提任务，读日志和结果，列出程序、配置和节点，读写数据和 KV |
 
-还没做：多租户鉴权、配额、沙箱、cgroup、日志追加、队列分片，以及两个任务同时写同一份 `data/<name>/` 时的合并。见 [待办](docs/todo.md)。
+调用方配额、速率、依赖、定时、标签和日志追加已经有了。还没做：多租户鉴权、cgroup 沙箱，以及两个任务同时写同一份 `data/<name>/` 时的合并。见 [待办](docs/todo.md)。
 
 ## 文档
 
@@ -34,6 +34,11 @@ Agent 通过 [MCP](docs/mcp.md) 使用同一条队列。约定在 [给 Agent](do
 | [给 Agent](docs/agent.md) | 要提交或查看任务的 Agent | 先调哪个工具，换一台机器以后任务还在不在 |
 | [MCP](docs/mcp.md) | 要把客户端接上来的人 | 怎么启动，怎么配到 Cursor |
 | [部署](docs/deploy.md) | 要在一台机器上跑起来的人 | systemd、Docker，以及怎么连 s3dfs |
+| [测试](docs/testing.md) | 要判断这轮能不能上的人 | 现有测试盖住了什么，还缺哪些 |
+| [业务](docs/business.md) | 要拿它跑真实任务的人 | 现在能承诺什么，哪些还做不到 |
+| [安全](docs/security.md) | 要决定它能不能碰到生产网络的人 | 边界在哪，哪几处还敞着 |
+| [产品](docs/product.md) | 要看页面能不能拿去给人用的人 | 现在这套页面在任务上哪里说不清 |
+| [界面](docs/ui.md) | 要改控制台的人 | 现在这套页面在布局和操作上哪里别扭 |
 | [待办](docs/todo.md) | 要排工作的人 | 还开着的项 |
 
 ## 一次任务

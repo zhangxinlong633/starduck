@@ -53,6 +53,7 @@ export type JobRecord = {
   label: string | null;
   memoryMaxMb: number | null;
   cpuMaxSec: number | null;
+  conflicts?: string[];
 };
 
 export type SubmitInput = {

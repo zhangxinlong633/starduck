@@ -90,7 +90,8 @@ describe("MCP", () => {
       expect(body).not.toContain("sk-test-fixture");
       const id = JSON.parse(body).job.id as string;
       const stored = await opened.jobs.get(id);
-      expect(stored?.llm?.apiKey).toBe("sk-test-fixture");
+      expect(stored?.llm?.apiKey).toBeNull();
+      expect(await opened.jobs.secretFor(id)).toBe("sk-test-fixture");
 
       const placeholder = await opened.client.callTool({
         name: "submit_job",

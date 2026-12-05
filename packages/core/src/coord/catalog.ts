@@ -49,6 +49,11 @@ export type WorkerBeat = {
   seenAt: string;
   currentJob: string | null;
   isolation: "process";
+  claimFailures?: number;
+  s3dfsOk?: boolean | null;
+  s3dfsMs?: number | null;
+  startedAt?: string;
+  restarts?: number;
 };
 
 export type PublishInput = {
@@ -232,7 +237,17 @@ export class Catalog {
     return this.listKeys(safe);
   }
 
-  async beat(id: string, currentJob: string | null): Promise<WorkerBeat> {
+  async worker(id: string): Promise<WorkerBeat | null> {
+    const safe = id.replace(/[^\w.-]/g, "_").slice(0, 120) || "worker";
+    const loaded = await this.readJson<WorkerBeat>(`workers/${safe}/heartbeat.json`);
+    return loaded?.value ?? null;
+  }
+
+  async beat(
+    id: string,
+    currentJob: string | null,
+    extra?: Pick<WorkerBeat, "claimFailures" | "s3dfsOk" | "s3dfsMs" | "startedAt" | "restarts">,
+  ): Promise<WorkerBeat> {
     const safe = id.replace(/[^\w.-]/g, "_").slice(0, 120) || "worker";
     const beat: WorkerBeat = {
       schema: 1,
@@ -242,6 +257,11 @@ export class Catalog {
       seenAt: new Date(this.clock()).toISOString(),
       currentJob,
       isolation: "process",
+      claimFailures: extra?.claimFailures ?? 0,
+      s3dfsOk: extra?.s3dfsOk ?? null,
+      s3dfsMs: extra?.s3dfsMs ?? null,
+      startedAt: extra?.startedAt ?? new Date(this.clock()).toISOString(),
+      restarts: extra?.restarts ?? 0,
     };
     await this.putJson(`workers/${safe}/heartbeat.json`, beat);
     return beat;

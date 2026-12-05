@@ -12,7 +12,7 @@ JSON。`STARDUST_TOKEN` 为空时不检查调用方。设了以后，除 `/healt
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
 | `GET` | `/health` | 进程和桶。`isolation` 是 `process`。`auth` 表示有没有打开令牌 |
-| `GET` | `/v1/overview` | 排队、成功、失败、节点 |
+| `GET` | `/v1/overview` | 排队、成功、失败、节点、队列深度、领取失败、重启次数、s3dfs 是否超时 |
 | `GET` `PUT` | `/v1/programs` `/v1/programs/:name` | 列出、登记 |
 | `GET` | `/v1/programs/:name/config` | 配置文本。查询参数 `version` |
 | `POST` | `/v1/jobs` | 提交。`program`、`shell`、`command` 三选一 |
@@ -43,7 +43,7 @@ JSON。`STARDUST_TOKEN` 为空时不检查调用方。设了以后，除 `/healt
 | `STARDUST_PORT` | `9741` | 控制台端口 |
 | `STARDUST_API_PORT` | `9740` | Nest 端口 |
 | `STARDUST_PUBLIC_URL` | `http://127.0.0.1:9741` | 写给子进程的控制台地址 |
-| `STARDUST_TOKEN` | 空 | 调用方令牌。空就是开发模式 |
+| `STARDUST_TOKEN` | 空 | 调用方令牌。空就是开发模式。`STARDUST_REQUIRE_S3DFS=1` 时必须设置。队列口 `:9750` 和 MCP HTTP 用同一把 |
 | `STARDUST_WORKER_ID` | 主机名和 pid | 租约主人 |
 | `STARDUST_POLL_MS` | `500` | 领取间隔 |
 | `STARDUST_CONCURRENCY` | `1` | 一台 worker 同时跑几个任务，最多 32 |
@@ -51,7 +51,10 @@ JSON。`STARDUST_TOKEN` 为空时不检查调用方。设了以后，除 `/healt
 | `STARDUST_QUOTA` | `0` | 每个 `caller` 同时未结束的任务数，0 是不限制 |
 | `STARDUST_RATE_PER_MIN` | `0` | 每个调用方每分钟最多提交多少条，0 是不限制 |
 | `STARDUST_LABELS` | 空 | worker 能领的标签，逗号分开。空标签的任务谁都能领 |
-| `STARDUST_RETENTION_SEC` | `0` | 成功、失败、取消的记录保留多久，0 是一直留着 |
+| `STARDUST_RETENTION_SEC` | `604800` | 成功、失败、取消的记录保留多久。默认 7 天。`0` 是一直留着 |
+| `STARDUST_CALLBACK_ALLOW` | 空 | 回调主机名允许名单，逗号分开。空着时拒绝本机、内网和元数据地址 |
+| `STARDUST_MEMORY_MB` | `0` | 这台 worker 同时跑的任务内存上限。0 是不预订。放不下的任务退回队列 |
+| `STARDUST_QUEUE_HOST` | `0.0.0.0` | 队列口绑定地址。生产模式要写成这台机器的内网地址 |
 | `STARDUST_CACHE` | 系统临时目录下的 `stardust-cache` | 程序缓存 |
 | `STARDUST_REQUIRE_S3DFS` | 未设置 | `1` 时连不上就失败 |
 | `STARDUST_SKIP_SEED` | 未设置 | `1` 时不登记示例 `neo` |

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 type Job = {
   id: string;
@@ -15,6 +15,10 @@ type Job = {
   exitCode: number | null;
   lastError: string | null;
   lease: { owner: string; expiresAt: string } | null;
+  caller?: string | null;
+  dependsOn?: string[];
+  callbackUrl?: string | null;
+  conflicts?: string[];
 };
 type Program = { name: string; kind: string; runtime: string; current: string; args: string[]; entry?: string };
 type Release = { version: string; entry: string; checksum: string; publishedAt: string; runtime: string; kind: string; args: string[] };
@@ -26,6 +30,7 @@ const NAV = [
   ["jobs", "任务"],
   ["submit", "提交"],
   ["workers", "节点"],
+  ["cron", "定时"],
   ["data", "数据"],
   ["kv", "KV"],
 ] as const;
@@ -76,6 +81,18 @@ function jobLabel(job: Job) {
   return (job.command ?? []).join(" ");
 }
 
+const STATUS_TEXT: Record<string, string> = {
+  queued: "排队",
+  running: "运行",
+  succeeded: "成功",
+  failed: "失败",
+  cancelled: "取消",
+};
+
+function statusText(status: string) {
+  return STATUS_TEXT[status] ?? status;
+}
+
 function statusClass(status: string) {
   if (status === "succeeded") return "ok";
   if (status === "failed" || status === "cancelled") return "bad";
@@ -83,33 +100,65 @@ function statusClass(status: string) {
   return "wait";
 }
 
+function when(iso: string) {
+  const at = Date.parse(iso);
+  if (!Number.isFinite(at)) return iso;
+  const delta = at - Date.now();
+  const abs = Math.abs(delta);
+  const text = abs < 60_000 ? `${Math.max(1, Math.round(abs / 1000))} 秒` : abs < 3_600_000 ? `${Math.round(abs / 60_000)} 分钟` : `${Math.round(abs / 3_600_000)} 小时`;
+  return delta >= 0 ? `${text}后` : `${text}前`;
+}
+
+function Field({ id, label, children }: { id: string; label: string; children: ReactNode }) {
+  return (
+    <div className="field">
+      <label htmlFor={id}>{label}</label>
+      {children}
+    </div>
+  );
+}
+
+const WORK_NAV = NAV.filter(([id]) => id !== "data" && id !== "kv");
+const DATA_NAV = NAV.filter(([id]) => id === "data" || id === "kv");
+
+function placeOf(raw: string) {
+  const [path, query = ""] = (raw || "overview").split("?");
+  const [page, arg] = path.split("/");
+  return { page: page || "overview", arg, query };
+}
+
 export function Console() {
-  const [hash, setHash] = useState("overview");
+  const [place, setPlace] = useState({ page: "overview", arg: undefined as string | undefined, query: "" });
   const [meta, setMeta] = useState("连接中");
   useEffect(() => {
-    const read = () => setHash(location.hash.replace(/^#/, "") || "overview");
+    const read = () => setPlace(placeOf(location.hash.replace(/^#/, "")));
     read();
     window.addEventListener("hashchange", read);
     api("/health").then((body) => {
-      const health = body as { isolation?: string; bucket?: string; endpoint?: string };
-      setMeta(`${health.isolation ?? "process"} · ${health.bucket ?? ""} · ${health.endpoint ?? ""}`);
+      const health = body as { fallback?: boolean; auth?: boolean; endpoint?: string };
+      const where = health.fallback ? "临时存储，重启就没了" : "已接上 s3dfs";
+      const auth = health.auth ? "已开令牌" : "未开令牌";
+      setMeta(`${where} · ${auth}`);
     }).catch(() => setMeta("连不上接口"));
     const timer = setInterval(read, 4000);
     return () => { window.removeEventListener("hashchange", read); clearInterval(timer); };
   }, []);
-  const [page, arg] = hash.split("/");
+  const { page, arg, query } = place;
   const title = NAV.find((item) => item[0] === page)?.[1] ?? "总览";
   return (
     <div className="app">
       <aside>
-        <img className="logo" src="/stardust-logo.jpg" alt="荒原星球上的小观测站，服务器、终端和天线发着青色的光" />
+        <img className="logo" src="/stardust-logo.jpg" alt="" />
         <h1 className="brand">星际尘埃</h1>
-        <p className="brand-note">任务在 s3dfs 里排队。worker 领走租约，fork 一个进程来跑。</p>
+        <p className="brand-note">任务放在 s3dfs。worker 领走后跑一个进程。</p>
         <nav>
-          {NAV.map(([id, label]) => (
-            <button key={id} className={page === id ? "active" : ""} type="button" onClick={() => { location.hash = id; }}>
-              {label}
-            </button>
+          <p className="nav-label">任务</p>
+          {WORK_NAV.map(([id, label]) => (
+            <a key={id} className={page === id ? "active" : ""} href={`#${id}`}>{label}</a>
+          ))}
+          <p className="nav-label">数据</p>
+          {DATA_NAV.map(([id, label]) => (
+            <a key={id} className={page === id ? "active" : ""} href={`#${id}`}>{label}</a>
           ))}
         </nav>
       </aside>
@@ -118,49 +167,76 @@ export function Console() {
           <h2>{arg && page === "jobs" ? arg : arg && page === "programs" ? arg : title}</h2>
           <div className="meta">{meta}</div>
         </header>
-        <View page={page ?? "overview"} arg={arg} />
+        <View page={page ?? "overview"} arg={arg} query={query} />
       </main>
     </div>
   );
 }
 
-function View({ page, arg }: { page: string; arg?: string }) {
+function View({ page, arg, query }: { page: string; arg?: string; query: string }) {
   if (page === "programs" && arg) return <ProgramDetail name={arg} />;
   if (page === "programs") return <Programs />;
   if (page === "jobs" && arg) return <JobDetail id={arg} />;
-  if (page === "jobs") return <Jobs />;
-  if (page === "submit") return <Submit />;
+  if (page === "jobs") return <Jobs query={query} />;
+  if (page === "submit") return <Submit programHint={new URLSearchParams(query).get("program") ?? ""} />;
   if (page === "workers") return <Workers />;
+  if (page === "cron") return <CronPage />;
   if (page === "data") return <DataPage />;
   if (page === "kv") return <KvPage />;
   return <Overview />;
 }
 
+type OverviewBody = {
+  counts: Record<string, number>;
+  workers: { alive: number; total: number; claimFailures?: number; restarts?: number };
+  programs: number;
+  recent: Job[];
+  queue?: { depth: number; leased: number; unreachable: string[] };
+  s3dfs?: { ok: boolean; ms: number };
+};
+
 function Overview() {
-  const [body, setBody] = useState<{ counts: Record<string, number>; workers: { alive: number; total: number }; programs: number; recent: Job[] } | null>(null);
+  const [body, setBody] = useState<OverviewBody | null>(null);
   const [error, setError] = useState("");
   const load = useCallback(() => {
-    api("/v1/overview").then((value) => setBody(value as never)).catch((err: Error) => setError(err.message));
+    api("/v1/overview").then((value) => setBody(value as OverviewBody)).catch((err: Error) => setError(err.message));
   }, []);
-  useEffect(load, [load]);
+  useEffect(() => {
+    load();
+    const timer = setInterval(load, 4000);
+    return () => clearInterval(timer);
+  }, [load]);
   if (error) return <p className="err">{error}</p>;
   if (!body) return <p className="muted">正在读取总览。</p>;
-  const cards = [
-    [body.counts.queued, "排队", "wait"],
-    [body.counts.running, "运行", "run"],
-    [body.counts.succeeded, "成功", "ok"],
-    [body.counts.failed, "失败", "bad"],
-    [`${body.workers.alive}/${body.workers.total}`, "节点", ""],
-  ] as const;
+  const failures = body.workers.claimFailures ?? 0;
+  const s3 = body.s3dfs;
+  const cards: Array<[string | number, string, string, string]> = [
+    [body.counts.queued ?? 0, "记录排队", "wait", "jobs?status=queued"],
+    [body.counts.running ?? 0, "运行中", "run", "jobs?status=running"],
+    [body.counts.succeeded ?? 0, "成功", "ok", "jobs?status=succeeded"],
+    [body.counts.failed ?? 0, "失败", "bad", "jobs?status=failed"],
+    [`${body.workers.alive}/${body.workers.total}`, "节点", "", "workers"],
+    [body.queue?.depth ?? 0, "待领", "", "jobs?status=queued"],
+    [failures, "领取失败", failures > 0 ? "bad" : "", "jobs?status=failed"],
+    [s3 ? (s3.ok ? "正常" : "超时") : "—", "存储", s3?.ok === false ? "bad" : "ok", ""],
+  ];
+  const unreachable = body.queue?.unreachable ?? [];
   return (
     <>
       <div className="cards">
-        {cards.map(([n, label, cls]) => (
-          <div className="card" key={label}><div className={`n ${cls}`}>{n ?? 0}</div><div className="l">{label}</div></div>
+        {cards.map(([n, label, cls, href]) => (
+          <button className="card" key={label} type="button" onClick={() => { if (href) location.hash = href; }}>
+            <div className={`n ${cls}`}>{n}</div>
+            <div className="l">{label}</div>
+          </button>
         ))}
       </div>
+      <p className="muted">记录排队是全部还没开始的任务。待领是内存里还没被领走的条数。</p>
       <section className="panel">
-        <p className="muted">程序 {body.programs} 个。下面是最近的任务。</p>
+        <p className="muted">
+          程序 {body.programs} 个。下面是最近的任务。
+          {unreachable.length > 0 ? ` 队列联系不上：${unreachable.join("、")}。` : ""}
+        </p>
         <JobTable jobs={body.recent} />
       </section>
     </>
@@ -182,7 +258,7 @@ function Programs() {
         <table>
           <thead><tr><th>名字</th><th>类型</th><th>运行时</th><th>当前版本</th><th>默认参数</th></tr></thead>
           <tbody>
-            {rows.length === 0 ? <tr><td colSpan={5} className="muted">还没有程序。下面可以登记一个，或等示例 neo 写入桶。</td></tr> : rows.map((p) => (
+            {rows.length === 0 ? <tr><td colSpan={5} className="muted">还没有程序。下面可以登记，或先用 <a className="jump" href="#submit">提交</a> 跑一条临时命令。</td></tr> : rows.map((p) => (
               <tr key={p.name}>
                 <td><button className="jump" type="button" onClick={() => { location.hash = `programs/${p.name}`; }}>{p.name}</button></td>
                 <td>{p.kind}</td><td>{p.runtime}</td><td>{p.current}</td><td>{(p.args || []).join(" ")}</td>
@@ -191,9 +267,10 @@ function Programs() {
           </tbody>
         </table>
       </section>
-      <section className="panel" style={{ marginTop: 12 }}>
-        <h3>登记程序</h3>
-        <p className="muted">脚本直接贴在下面。二进制用 base64。登记后任何节点都会拉到本地缓存再 fork。</p>
+      <p className="muted">先用已有程序 <a className="jump" href="#submit">提交一条任务</a>。要放上自己的脚本，再打开下面的登记。</p>
+      <details className="panel">
+        <summary>登记一个新程序</summary>
+        <p className="muted">脚本贴在下面。二进制用 base64。登记后各节点会拉到本地再跑。</p>
         <form onSubmit={async (ev) => {
           ev.preventDefault();
           const fd = new FormData(ev.currentTarget);
@@ -212,20 +289,24 @@ function Programs() {
           } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
         }}>
           <div className="split">
-            <div><label>名字</label><input name="name" required /></div>
-            <div><label>版本</label><input name="version" defaultValue="1.0.0" required /></div>
+            <Field id="prog-name" label="名字"><input id="prog-name" name="name" required /></Field>
+            <Field id="prog-version" label="版本"><input id="prog-version" name="version" defaultValue="1.0.0" required /></Field>
           </div>
           <div className="split">
-            <div><label>类型</label><select name="kind"><option value="program">program</option><option value="agent">agent</option></select></div>
-            <div><label>运行时</label><select name="runtime"><option>shell</option><option>node</option><option>python</option><option>binary</option></select></div>
+            <Field id="prog-kind" label="类型">
+              <select id="prog-kind" name="kind"><option value="program">程序</option><option value="agent">代理</option></select>
+            </Field>
+            <Field id="prog-runtime" label="运行时">
+              <select id="prog-runtime" name="runtime"><option value="shell">shell</option><option value="node">node</option><option value="python">python</option><option value="binary">binary</option></select>
+            </Field>
           </div>
-          <label>入口文件名</label><input name="entry" defaultValue="run.sh" />
-          <label>默认参数，空格分开</label><input name="args" placeholder="dag run show_time" />
-          <label>程序文本</label><textarea name="artifactText" defaultValue={"#!/bin/sh\necho 星际尘埃\n"} />
-          <label>配置</label><textarea name="configText" />
-          <p className="row" style={{ marginTop: 12 }}><button type="submit">登记</button><span className="muted">{msg}</span></p>
+          <Field id="prog-entry" label="入口文件名"><input id="prog-entry" name="entry" defaultValue="run.sh" /></Field>
+          <Field id="prog-args" label="默认参数，空格分开"><input id="prog-args" name="args" placeholder="dag run show_time" /></Field>
+          <Field id="prog-text" label="程序文本"><textarea id="prog-text" name="artifactText" defaultValue={"#!/bin/sh\necho 星际尘埃\n"} /></Field>
+          <Field id="prog-config" label="配置"><textarea id="prog-config" name="configText" /></Field>
+          <p className="actions" style={{ marginTop: 12 }}><button type="submit">登记</button><span className="muted">{msg}</span></p>
         </form>
-      </section>
+      </details>
     </>
   );
 }
@@ -271,13 +352,14 @@ function ProgramDetail({ name }: { name: string }) {
       </table>
       <h3>配置 · {picked}</h3>
       <pre>{redactConfig(config) || "这个版本没有单独的配置对象。"}</pre>
-      <p><button className="jump" type="button" onClick={() => { location.hash = "submit"; }}>用它提交任务</button></p>
+      <p><a className="jump" href={`#submit?program=${encodeURIComponent(name)}`}>用它提交任务</a></p>
     </section>
   );
 }
 
-function Jobs() {
-  const [status, setStatus] = useState("");
+function Jobs({ query }: { query: string }) {
+  const initial = new URLSearchParams(query).get("status") ?? "";
+  const [status, setStatus] = useState(initial);
   const [program, setProgram] = useState("");
   const [jobs, setJobs] = useState<Job[] | null>(null);
   const [error, setError] = useState("");
@@ -288,18 +370,23 @@ function Jobs() {
     const body = await api(`/v1/jobs?${q.toString()}`) as { jobs: Job[] };
     setJobs(body.jobs);
   }, []);
-  useEffect(() => { load("", "").catch((err: Error) => setError(err.message)); }, [load]);
+  useEffect(() => {
+    setStatus(initial);
+    load(initial, "").catch((err: Error) => setError(err.message));
+  }, [initial, load]);
   if (error) return <p className="err">{error}</p>;
   return (
     <section className="panel">
-      <div className="row">
-        <label>状态</label>
-        <select value={status} onChange={(ev) => setStatus(ev.target.value)}>
-          <option value="">全部</option>
-          {["queued", "running", "succeeded", "failed", "cancelled"].map((s) => <option key={s}>{s}</option>)}
-        </select>
-        <label>程序</label>
-        <input style={{ maxWidth: 180 }} value={program} onChange={(ev) => setProgram(ev.target.value)} />
+      <div className="filters">
+        <Field id="job-status" label="状态">
+          <select id="job-status" value={status} onChange={(ev) => setStatus(ev.target.value)}>
+            <option value="">全部</option>
+            {Object.entries(STATUS_TEXT).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </Field>
+        <Field id="job-program" label="程序">
+          <input id="job-program" value={program} onChange={(ev) => setProgram(ev.target.value)} />
+        </Field>
         <button className="ghost" type="button" onClick={() => load(status, program.trim()).catch((err: Error) => setError(err.message))}>筛选</button>
       </div>
       {jobs ? <JobTable jobs={jobs} /> : <p className="muted">正在读取任务。</p>}
@@ -307,7 +394,7 @@ function Jobs() {
   );
 }
 
-function Submit() {
+function Submit({ programHint }: { programHint: string }) {
   const [programs, setPrograms] = useState<Program[] | null>(null);
   const [mode, setMode] = useState<"program" | "command">("program");
   const [program, setProgram] = useState("");
@@ -317,14 +404,17 @@ function Submit() {
   const [apiKey, setApiKey] = useState("");
   const [hint, setHint] = useState("从已登记的配置带出。占位符不会当成密钥。");
   const [msg, setMsg] = useState("");
+  const [idem, setIdem] = useState("");
   useEffect(() => {
+    setIdem(`ui-${Date.now().toString(36)}`);
     api("/v1/programs").then((body) => {
       const list = (body as { programs: Program[] }).programs;
       setPrograms(list);
-      const initial = list.some((item) => item.name === "neo") ? "neo" : (list[0]?.name ?? "");
+      const hinted = programHint && list.some((item) => item.name === programHint);
+      const initial = hinted ? programHint : list.some((item) => item.name === "neo") ? "neo" : (list[0]?.name ?? "");
       setProgram(initial);
     }).catch((err: Error) => setMsg(err.message));
-  }, []);
+  }, [programHint]);
   useEffect(() => {
     if (!program || mode !== "program") return;
     const query = version.trim() ? `?version=${encodeURIComponent(version.trim())}` : "";
@@ -352,18 +442,20 @@ function Submit() {
       <form onSubmit={async (ev) => {
         ev.preventDefault();
         const fd = new FormData(ev.currentTarget);
-        const key = String(fd.get("idempotencyKey") || `ui-${Date.now().toString(36)}`);
+        const key = String(fd.get("idempotencyKey") || idem);
         const body: Record<string, unknown> = {
           idempotencyKey: key,
           timeoutSec: Number(fd.get("timeoutSec") || 120),
           maxAttempts: 1,
           priority: Number(fd.get("priority") || 0),
           delaySec: Number(fd.get("delaySec") || 0),
+          caller: String(fd.get("caller") || "").trim() || undefined,
+          callbackUrl: String(fd.get("callbackUrl") || "").trim() || undefined,
         };
+        const depends = String(fd.get("dependsOn") || "").split(/[\s,]+/).filter(Boolean);
+        if (depends.length) body.dependsOn = depends;
         if (mode === "command") {
-          const command = String(fd.get("command") || "").split(/\s+/).filter(Boolean);
-          if (command.length) body.command = command;
-          else body.shell = fd.get("shell");
+          body.shell = String(fd.get("shell") || "");
         } else {
           body.program = program;
           if (version.trim()) body.programVersion = version.trim();
@@ -379,40 +471,55 @@ function Submit() {
           location.hash = `jobs/${res.job.id}`;
         } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
       }}>
+        <h3 className="section">跑什么</h3>
         {mode === "program" ? (
           <div>
-            <label>程序</label>
-            <select value={program} onChange={(ev) => setProgram(ev.target.value)}>
-              {programs.length === 0 ? <option value="">还没有程序</option> : programs.map((p) => (
-                <option key={p.name} value={p.name}>{p.name} · {(p.args || []).join(" ")}</option>
-              ))}
-            </select>
-            <label>版本，留空用当前版本</label>
-            <input value={version} onChange={(ev) => setVersion(ev.target.value)} />
-            <label>参数 / 提示词</label>
-            <textarea name="prompt" placeholder="查看上海的天气" />
+            <Field id="submit-program" label="程序">
+              <select id="submit-program" value={program} onChange={(ev) => setProgram(ev.target.value)}>
+                {programs.length === 0 ? <option value="">还没有程序</option> : programs.map((p) => (
+                  <option key={p.name} value={p.name}>{p.name} · {(p.args || []).join(" ")}</option>
+                ))}
+              </select>
+            </Field>
+            <Field id="submit-version" label="版本，留空用当前版本">
+              <input id="submit-version" value={version} onChange={(ev) => setVersion(ev.target.value)} />
+            </Field>
+            <Field id="submit-prompt" label="参数 / 提示词">
+              <textarea id="submit-prompt" name="prompt" placeholder="查看上海的天气" />
+            </Field>
             <p className="muted">整段作为一个参数。留空则用程序自己的默认参数，例如 neo 的 dag run show_time。</p>
             <div className="split">
-              <div><label>LLM 地址</label><input value={base} placeholder="https://api.deepseek.com/v1" onChange={(ev) => setBase(ev.target.value)} /></div>
-              <div><label>模型</label><input value={model} placeholder="deepseek-chat" onChange={(ev) => setModel(ev.target.value)} /></div>
+              <Field id="submit-base" label="LLM 地址">
+                <input id="submit-base" value={base} placeholder="https://api.deepseek.com/v1" onChange={(ev) => setBase(ev.target.value)} />
+              </Field>
+              <Field id="submit-model" label="模型">
+                <input id="submit-model" value={model} placeholder="deepseek-chat" onChange={(ev) => setModel(ev.target.value)} />
+              </Field>
             </div>
-            <label>API key</label>
-            <input type="password" autoComplete="off" value={apiKey} onChange={(ev) => setApiKey(ev.target.value)} />
+            <Field id="submit-key" label="API key">
+              <input id="submit-key" type="password" autoComplete="off" value={apiKey} onChange={(ev) => setApiKey(ev.target.value)} />
+            </Field>
             <p className="muted">{hint}</p>
           </div>
         ) : (
           <div>
-            <label>shell</label>
-            <textarea name="shell" defaultValue="echo 星际尘埃" />
-            <p className="muted">shell 走 /bin/sh -c。要直接 exec，把命令写进 command，用空格分开。</p>
-            <label>command</label>
-            <input name="command" />
+            <Field id="submit-shell" label="命令">
+              <textarea id="submit-shell" name="shell" defaultValue="echo 星际尘埃" />
+            </Field>
+            <p className="muted">整段交给 /bin/sh -c，空格和中文都会留在同一条命令里。</p>
           </div>
         )}
-        <label>幂等键</label><input name="idempotencyKey" />
-        <label>超时（秒）</label><input name="timeoutSec" defaultValue="120" />
-        <label>优先级（-20–20，越小越先）</label><input name="priority" defaultValue="0" />
-        <label>延迟（秒）</label><input name="delaySec" defaultValue="0" />
+        <h3 className="section">何时跑、通知谁</h3>
+        <Field id="submit-idem" label="幂等键">
+          <input id="submit-idem" name="idempotencyKey" value={idem} onChange={(ev) => setIdem(ev.target.value)} />
+        </Field>
+        <p className="muted">同一次提交失败后不要改这把键，再点会回到同一条任务。</p>
+        <Field id="submit-timeout" label="超时（秒）"><input id="submit-timeout" name="timeoutSec" defaultValue="120" /></Field>
+        <Field id="submit-caller" label="调用方"><input id="submit-caller" name="caller" placeholder="用来计配额" /></Field>
+        <Field id="submit-priority" label="优先级（-20–20，越小越先）"><input id="submit-priority" name="priority" defaultValue="0" /></Field>
+        <Field id="submit-delay" label="延迟（秒）"><input id="submit-delay" name="delaySec" defaultValue="0" /></Field>
+        <Field id="submit-deps" label="等这些任务成功"><input id="submit-deps" name="dependsOn" placeholder="job_… 用逗号分开" /></Field>
+        <Field id="submit-callback" label="结束回调"><input id="submit-callback" name="callbackUrl" placeholder="https://example.com/hooks/stardust" /></Field>
         <p className="row" style={{ marginTop: 12 }}><button type="submit">提交</button><span className="muted">{msg}</span></p>
       </form>
     </section>
@@ -420,23 +527,43 @@ function Submit() {
 }
 
 function Workers() {
-  const [rows, setRows] = useState<Array<{ id: string; hostname: string; stale: boolean; seenAt: string; currentJob: string | null }> | null>(null);
+  const [rows, setRows] = useState<Array<{ id: string; hostname: string; stale: boolean; seenAt: string; currentJob: string | null; drain?: boolean }> | null>(null);
   const [error, setError] = useState("");
-  useEffect(() => {
+  const load = useCallback(() => {
     api("/v1/workers").then((body) => setRows((body as { workers: never }).workers)).catch((err: Error) => setError(err.message));
   }, []);
+  useEffect(() => { load(); }, [load]);
   if (error) return <p className="err">{error}</p>;
   if (!rows) return <p className="muted">正在读取节点。</p>;
   return (
     <section className="panel">
+      <div className="table-wrap">
       <table>
-        <thead><tr><th>节点</th><th>主机</th><th>状态</th><th>心跳</th><th>当前任务</th><th>隔离</th></tr></thead>
+        <thead><tr><th>节点</th><th>主机</th><th>状态</th><th>心跳</th><th>当前任务</th><th>隔离</th><th></th></tr></thead>
         <tbody>
-          {rows.length === 0 ? <tr><td colSpan={6} className="muted">还没有心跳。pnpm dev 起来后这里会出现本机 worker。</td></tr> : rows.map((w) => (
-            <tr key={w.id}><td>{w.id}</td><td>{w.hostname}</td><td className={w.stale ? "bad" : "ok"}>{w.stale ? "超时" : "在线"}</td><td>{w.seenAt}</td><td>{w.currentJob || "—"}</td><td>process</td></tr>
+          {rows.length === 0 ? <tr><td colSpan={7} className="muted">还没有心跳。本机 worker 起来后会出现在这里。</td></tr> : rows.map((w) => (
+            <tr key={w.id}>
+              <td>{w.id}</td><td>{w.hostname}</td><td className={w.stale ? "bad" : "ok"}>{w.drain ? "排空中" : w.stale ? "超时" : "在线"}</td><td>{when(w.seenAt)}</td><td>{w.currentJob || "—"}</td><td>进程</td>
+              <td className="actions">
+                {w.drain ? (
+                  <button className="ghost" type="button" onClick={async () => {
+                    if (!confirm(`让 ${w.id} 重新领取任务？`)) return;
+                    await api(`/v1/workers/${encodeURIComponent(w.id)}/drain`, { method: "DELETE" });
+                    load();
+                  }}>恢复</button>
+                ) : (
+                  <button className="ghost" type="button" onClick={async () => {
+                    if (!confirm(`让 ${w.id} 不再领新任务？正在跑的会跑完。`)) return;
+                    await api(`/v1/workers/${encodeURIComponent(w.id)}/drain`, { method: "POST" });
+                    load();
+                  }}>排空</button>
+                )}
+              </td>
+            </tr>
           ))}
         </tbody>
       </table>
+      </div>
     </section>
   );
 }
@@ -454,9 +581,11 @@ function DataPage() {
   if (error) return <p className="err">{error}</p>;
   return (
     <section className="panel">
-      <div className="row">
-        <label>前缀</label>
-        <input style={{ maxWidth: 280 }} value={prefix} onChange={(ev) => setPrefix(ev.target.value)} />
+      <p className="muted">这里的对象和任务共用。写入同名文件会盖掉原来的那份。</p>
+      <div className="filters">
+        <Field id="data-prefix" label="前缀">
+          <input id="data-prefix" value={prefix} onChange={(ev) => setPrefix(ev.target.value)} />
+        </Field>
         <button className="ghost" type="button" onClick={() => load(prefix).catch((err: Error) => setError(err.message))}>列出</button>
       </div>
       {keys === null ? <p className="muted">正在列出数据。</p> : keys.length === 0 ? <p className="muted">这个前缀下还没有对象。</p> : (
@@ -491,12 +620,14 @@ function KvPage() {
           await api(`/v1/kv/${encodeURIComponent(ns)}/item`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ key, text }) });
           await list(ns);
         }}>
-          <label>namespace</label><input value={ns} onChange={(ev) => setNs(ev.target.value)} />
-          <label>key</label><input value={key} onChange={(ev) => setKey(ev.target.value)} />
-          <label>值</label><textarea value={text} onChange={(ev) => setText(ev.target.value)} />
-          <p className="row" style={{ marginTop: 12 }}>
+          <p className="muted">删除会立刻抹掉这个键。先确认名字。</p>
+          <Field id="kv-ns" label="namespace"><input id="kv-ns" value={ns} onChange={(ev) => setNs(ev.target.value)} /></Field>
+          <Field id="kv-key" label="key"><input id="kv-key" value={key} onChange={(ev) => setKey(ev.target.value)} /></Field>
+          <Field id="kv-text" label="值"><textarea id="kv-text" value={text} onChange={(ev) => setText(ev.target.value)} /></Field>
+          <p className="actions" style={{ marginTop: 12 }}>
             <button type="submit">写入</button>
             <button className="ghost" type="button" onClick={async () => {
+              if (!confirm(`删除 ${ns} / ${key}？`)) return;
               await api(`/v1/kv/${encodeURIComponent(ns)}/item?key=${encodeURIComponent(key)}`, { method: "DELETE" });
               await list(ns);
             }}>删除</button>
@@ -517,22 +648,98 @@ function KvPage() {
   );
 }
 
-function JobTable({ jobs }: { jobs: Job[] }) {
+function CronPage() {
+  const [rows, setRows] = useState<Array<{ id: string; intervalSec: number; dailyAt?: string | null; weekdays?: boolean; shell: string | null; command: string[] | null; program: string | null }> | null>(null);
+  const [programs, setPrograms] = useState<Program[]>([]);
+  const [error, setError] = useState("");
+  const [msg, setMsg] = useState("");
+  const load = useCallback(() => {
+    api("/v1/cron").then((body) => setRows((body as { crons: never }).crons)).catch((err: Error) => setError(err.message));
+    api("/v1/programs").then((body) => setPrograms((body as { programs: Program[] }).programs)).catch(() => undefined);
+  }, []);
+  useEffect(load, [load]);
+  if (error) return <p className="err">{error}</p>;
+  if (!rows) return <p className="muted">正在读取定时任务。</p>;
   return (
+    <section className="panel">
+      <p className="muted">每天的时刻按 UTC，比北京时间晚 8 小时。跑起来之后调用方是 cron:名字。</p>
+      <form onSubmit={async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(ev.currentTarget);
+        const dailyAt = String(fd.get("dailyAt") || "").trim();
+        const program = String(fd.get("program") || "").trim();
+        const shell = String(fd.get("shell") || "").trim();
+        const body: Record<string, unknown> = {
+          id: String(fd.get("id") || "").trim() || undefined,
+          intervalSec: Number(fd.get("intervalSec") || 3600),
+        };
+        if (program) body.program = program;
+        else body.shell = shell;
+        if (dailyAt) body.dailyAt = dailyAt;
+        body.weekdays = fd.get("weekdays") === "1";
+        setMsg("保存中");
+        try {
+          await api("/v1/cron", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+          setMsg("已保存");
+          load();
+        } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+      }}>
+        <Field id="cron-id" label="名字"><input id="cron-id" name="id" placeholder="daily-report" /></Field>
+        <Field id="cron-interval" label="间隔（秒）"><input id="cron-interval" name="intervalSec" defaultValue="3600" /></Field>
+        <Field id="cron-daily" label="每天 UTC，留空则按间隔"><input id="cron-daily" name="dailyAt" placeholder="09:00" /></Field>
+        <p className="row"><input id="cron-weekdays" name="weekdays" type="checkbox" value="1" style={{ width: "auto" }} /><label htmlFor="cron-weekdays">只在工作日（UTC 周一到周五）</label></p>
+        <Field id="cron-program" label="程序，留空则用下面的命令">
+          <select id="cron-program" name="program" defaultValue="">
+            <option value="">不用程序</option>
+            {programs.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
+          </select>
+        </Field>
+        <Field id="cron-shell" label="命令"><input id="cron-shell" name="shell" placeholder="echo hi" /></Field>
+        <p className="actions" style={{ marginTop: 12 }}><button type="submit">保存</button><span className="muted">{msg}</span></p>
+      </form>
+      <div className="table-wrap">
+      <table>
+        <thead><tr><th>名字</th><th>何时</th><th>内容</th><th></th></tr></thead>
+        <tbody>
+          {rows.length === 0 ? <tr><td colSpan={4} className="muted">还没有定时任务。填上面的表就会按间隔或每天跑一次。</td></tr> : rows.map((row) => (
+            <tr key={row.id}>
+              <td>{row.id}</td>
+              <td>{`${row.dailyAt ? `每天 ${row.dailyAt} UTC` : `每 ${row.intervalSec} 秒`}${row.weekdays ? " · 工作日" : ""}`}</td>
+              <td>{row.program || row.shell || (row.command ?? []).join(" ")}</td>
+              <td><button className="ghost" type="button" onClick={async () => {
+                if (!confirm(`删除定时任务 ${row.id}？`)) return;
+                await api(`/v1/cron/${encodeURIComponent(row.id)}`, { method: "DELETE" });
+                load();
+              }}>删除</button></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      </div>
+    </section>
+  );
+}
+
+function JobTable({ jobs }: { jobs: Job[] }) {
+  if (jobs.length === 0) return <p className="muted">还没有任务。<a className="jump" href="#submit">去提交一条</a></p>;
+  return (
+    <div className="table-wrap">
     <table>
-      <thead><tr><th>任务</th><th>状态</th><th>次数</th><th>内容</th><th>隔离</th></tr></thead>
+      <thead><tr><th>任务</th><th>调用方</th><th>状态</th><th>次数</th><th>内容</th><th>隔离</th></tr></thead>
       <tbody>
-        {jobs.length === 0 ? <tr><td colSpan={5} className="muted">还没有任务。</td></tr> : jobs.map((job) => (
+        {jobs.map((job) => (
           <tr key={job.id}>
-            <td><button className="jump" type="button" onClick={() => { location.hash = `jobs/${job.id}`; }}>{job.id}</button></td>
-            <td className={statusClass(job.status)}>{job.status}</td>
+            <td><a className="jump" href={`#jobs/${job.id}`}>{job.id}</a></td>
+            <td>{job.caller || "—"}</td>
+            <td className={statusClass(job.status)}>{statusText(job.status)}</td>
             <td>{job.attempt}/{job.maxAttempts}</td>
             <td>{jobLabel(job)}</td>
-            <td>{job.isolation || "—"}</td>
+            <td>{job.isolation === "process" ? "进程" : job.isolation || "—"}</td>
           </tr>
         ))}
       </tbody>
     </table>
+    </div>
   );
 }
 
@@ -542,6 +749,7 @@ function JobDetail({ id }: { id: string }) {
   const [result, setResult] = useState("");
   const [attempts, setAttempts] = useState<Attempt[]>([]);
   const [error, setError] = useState("");
+  const statusRef = useRef("");
   const load = useCallback(async () => {
     const [body, logBody, resultBody, attemptBody] = await Promise.all([
       api(`/v1/jobs/${encodeURIComponent(id)}`) as Promise<{ job: Job }>,
@@ -549,20 +757,33 @@ function JobDetail({ id }: { id: string }) {
       api(`/v1/jobs/${encodeURIComponent(id)}/result`) as Promise<{ text: string }>,
       api(`/v1/jobs/${encodeURIComponent(id)}/attempts`) as Promise<{ attempts: Attempt[] }>,
     ]);
+    statusRef.current = body.job.status;
     setJob(body.job);
     setLog(logBody.text || "");
     setResult(resultBody.text || "");
     setAttempts(attemptBody.attempts);
   }, [id]);
-  useEffect(() => { load().catch((err: Error) => setError(err.message)); }, [load]);
+  useEffect(() => {
+    let alive = true;
+    const tick = () => load().catch((err: Error) => { if (alive) setError(err.message); });
+    void tick();
+    const timer = setInterval(() => {
+      if (["succeeded", "failed", "cancelled"].includes(statusRef.current)) return;
+      tick();
+    }, 2000);
+    return () => { alive = false; clearInterval(timer); };
+  }, [load]);
   if (error) return <p className="err">{error}</p>;
   if (!job) return <p className="muted">正在读取任务。</p>;
   const lines = log ? log.split("\n").length : 0;
   return (
     <section className="panel">
-      <p className={statusClass(job.status)}>{job.status} · 第 {job.attempt}/{job.maxAttempts} 次 · 隔离 {job.isolation || "process"} · 退出码 {job.exitCode ?? "—"}</p>
+      <p className={statusClass(job.status)}>{statusText(job.status)} · 第 {job.attempt}/{job.maxAttempts} 次 · 隔离 {job.isolation === "process" ? "进程" : job.isolation || "进程"} · 退出码 {job.exitCode ?? "—"}</p>
       <p>{jobLabel(job)}</p>
-      <p className="muted">租约 {job.lease ? `${job.lease.owner} 到 ${job.lease.expiresAt}` : "无"}{job.lastError ? ` · ${job.lastError}` : ""}</p>
+      <p className="muted">调用方 {job.caller || "—"}{job.callbackUrl ? ` · 回调 ${job.callbackUrl}` : ""}</p>
+      {(job.dependsOn ?? []).length > 0 ? <p>等待 {job.dependsOn!.map((dep) => <a className="jump" key={dep} href={`#jobs/${dep}`}>{dep}</a>)}</p> : null}
+      {(job.conflicts ?? []).length > 0 ? <p className="bad">共享数据有冲突：{job.conflicts!.join("、")}</p> : null}
+      <p className="muted">租约 {job.lease ? `${job.lease.owner}，${when(job.lease.expiresAt)}到期` : "无"}{job.lastError ? ` · ${job.lastError}` : ""}</p>
       <p className="row">
         <button className="ghost" type="button" onClick={async () => { await api(`/v1/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }); await load(); }}>取消</button>
         <button type="button" onClick={async () => {
@@ -575,7 +796,7 @@ function JobDetail({ id }: { id: string }) {
         <thead><tr><th>次数</th><th>结果</th><th>退出码</th><th>错误</th><th>时间</th></tr></thead>
         <tbody>
           {attempts.length === 0 ? <tr><td colSpan={5} className="muted">还没有完成过的尝试。</td></tr> : attempts.map((row) => (
-            <tr key={row.attempt}><td>{row.attempt}</td><td className={statusClass(row.status)}>{row.status}</td><td>{row.exitCode ?? "—"}</td><td>{row.error || "—"}</td><td>{row.at}</td></tr>
+            <tr key={row.attempt}><td>{row.attempt}</td><td className={statusClass(row.status)}>{statusText(row.status)}</td><td>{row.exitCode ?? "—"}</td><td>{row.error || "—"}</td><td>{when(row.at)}</td></tr>
           ))}
         </tbody>
       </table>

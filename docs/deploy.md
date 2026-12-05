@@ -30,7 +30,9 @@ pnpm --filter @stardust/web start
 
 两个密钥和 s3dfs 保持一致，或者都留空。只设一个会导致签名对不上。
 
-`STARDUST_TOKEN` 可选。空着就是开发模式。设了以后，控制台进程会在转发 `/v1` 时带上它。直接访问 `:9740` 的客户端也要带。
+`STARDUST_TOKEN` 在开发时可以空着。`STARDUST_REQUIRE_S3DFS=1` 时必须设置，API、控制台转发、MCP HTTP 和队列口 `:9750` 用同一把。`/health` 仍然不带令牌。
+
+连 s3dfs 时看 `/_s3dfs/health`。对方有响应就算连上，包括 503 但 `indexOk` 不是 false。只有连不上，或者索引明确不可用，才拒绝启动。
 
 ## Docker
 

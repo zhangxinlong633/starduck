@@ -4,10 +4,20 @@ const opened = await openRuntime();
 if (process.env.STARDUST_SEED === "1") await seedSample(opened.catalog, console.log);
 const isolate = new ProcessIsolate();
 const controller = new AbortController();
+const startedAt = new Date().toISOString();
+const previous = await opened.catalog.worker(opened.cfg.workerId).catch(() => null);
+const restarts = previous && previous.pid !== process.pid ? (previous.restarts ?? 0) + 1 : (previous?.restarts ?? 0);
+const snapshot = setInterval(() => {
+  void opened.jobs.persistQueue().catch((err: unknown) => {
+    console.error(`队列快照失败 ${err instanceof Error ? err.message : err}`);
+  });
+}, 5000);
+snapshot.unref();
 let stopping = false;
 const stop = () => {
   if (stopping) return;
   stopping = true;
+  clearInterval(snapshot);
   controller.abort();
   setTimeout(() => {
     void opened.jobs.persistQueue().finally(() => process.exit(0));
@@ -27,6 +37,10 @@ await runWorker({
   autoscale: opened.cfg.autoscale,
   retentionSec: opened.cfg.retentionSec,
   cron: opened.cron,
+  startedAt,
+  restarts,
+  callbackAllow: opened.cfg.callbackAllow,
+  memoryMb: opened.cfg.memoryMb,
   signal: controller.signal,
   log: (line) => console.log(line),
   cacheRoot: opened.cfg.cacheDir,

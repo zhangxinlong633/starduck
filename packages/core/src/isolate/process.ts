@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { seatbeltWrap } from "./sandbox.js";
 import type { RunRequest, RunResult } from "./types.js";
 
 const LOG_LIMIT = 256_000;
@@ -24,13 +25,25 @@ export class ProcessIsolate {
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
       let timedOut = false;
-      const child = spawn(commandOf(req), argsOf(req), {
+      const wrapped = seatbeltWrap(dir, commandOf(req), argsOf(req));
+      const child = spawn(wrapped.file, wrapped.args, {
         cwd: dir,
         env: taskEnv(req, payloadPath, resultPath),
         stdio: ["ignore", "pipe", "pipe"],
+        detached: wrapped.file.endsWith("sandbox-exec"),
       });
       applyLimits(child, req.job.memoryMaxMb, req.job.cpuMaxSec);
-      const killer = () => child.kill("SIGKILL");
+      const killer = () => {
+        if (child.pid && wrapped.file.endsWith("sandbox-exec")) {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+            return;
+          } catch {
+            // 进程组不在时退回杀这一个进程。
+          }
+        }
+        child.kill("SIGKILL");
+      };
       if (req.signal.aborted) killer();
       else req.signal.addEventListener("abort", killer, { once: true });
       const timer = setTimeout(() => {
@@ -56,7 +69,8 @@ export class ProcessIsolate {
       req.signal.removeEventListener("abort", killer);
       const outText = Buffer.concat(stdout).toString("utf8");
       const errText = Buffer.concat(stderr).toString("utf8");
-      const log = clip(timedOut ? `${outText}${errText}\n任务超时\n` : `${outText}${errText}`);
+      const note = wrapped.file.endsWith("sandbox-exec") ? "沙箱 seatbelt：只能写任务目录，不能读家目录。\n" : "";
+      const log = clip(note + (timedOut ? `${outText}${errText}\n任务超时\n` : `${outText}${errText}`));
       let result = Buffer.alloc(0);
       try {
         result = await readFile(resultPath);

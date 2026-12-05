@@ -9,6 +9,10 @@ export type CronJob = {
   command: string[] | null;
   program: string | null;
   lastRunAt: number;
+  /** `HH:MM`，按 UTC。有它时不再看 intervalSec。 */
+  dailyAt?: string | null;
+  /** 为 true 时跳过 UTC 周六和周日。 */
+  weekdays?: boolean;
 };
 
 export class CronStore {
@@ -43,8 +47,12 @@ export class CronStore {
   async tick(now: number, jobs: JobStore): Promise<number> {
     let started = 0;
     for (const cron of await this.list()) {
-      if (now - cron.lastRunAt < cron.intervalSec * 1000) continue;
-      const slot = Math.floor(now / (cron.intervalSec * 1000));
+      if (cron.weekdays && weekend(now)) continue;
+      const daily = cron.dailyAt ?? null;
+      if (daily) {
+        if (!dailyDue(daily, now, cron.lastRunAt)) continue;
+      } else if (now - cron.lastRunAt < cron.intervalSec * 1000) continue;
+      const slot = daily ? new Date(now).toISOString().slice(0, 10) : Math.floor(now / (cron.intervalSec * 1000));
       await jobs.submit({
         idempotencyKey: `cron/${cron.id}/${slot}`,
         shell: cron.shell,
@@ -69,4 +77,23 @@ export class CronStore {
 
 function key(id: string): string {
   return `cron/${id}.json`;
+}
+
+function weekend(now: number): boolean {
+  const day = new Date(now).getUTCDay();
+  return day === 0 || day === 6;
+}
+
+function dailyDue(dailyAt: string, now: number, lastRunAt: number): boolean {
+  const match = /^(\d{2}):(\d{2})$/.exec(dailyAt);
+  if (!match) return false;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour > 23 || minute > 59) return false;
+  const date = new Date(now);
+  const minutes = date.getUTCHours() * 60 + date.getUTCMinutes();
+  if (minutes < hour * 60 + minute) return false;
+  const day = date.toISOString().slice(0, 10);
+  const lastDay = lastRunAt > 0 ? new Date(lastRunAt).toISOString().slice(0, 10) : "";
+  return day !== lastDay;
 }

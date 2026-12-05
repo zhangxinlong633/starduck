@@ -30,6 +30,8 @@ export type Config = {
   labels: string[] | null;
   retentionSec: number;
   autoscale: boolean;
+  callbackAllow: string[];
+  memoryMb: number;
 };
 
 function num(raw: string | undefined, fallback: number): number {
@@ -56,7 +58,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     mcpTransport: env.STARDUST_MCP_TRANSPORT === "http" ? "http" : "stdio",
     mcpHost: env.STARDUST_MCP_HOST ?? "127.0.0.1",
     mcpPort: num(env.STARDUST_MCP_PORT, 9742),
-    mcpToken: env.STARDUST_MCP_TOKEN ?? "",
+    mcpToken: env.STARDUST_MCP_TOKEN || env.STARDUST_TOKEN || "",
     nodeId: env.STARDUST_NODE_ID || hostname(),
     queuePeers: parsePeers(env.STARDUST_QUEUE_PEERS),
     queueListen: env.STARDUST_QUEUE_LISTEN === "1",
@@ -66,8 +68,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     quota: Math.max(0, num(env.STARDUST_QUOTA, 0)),
     ratePerMin: Math.max(0, num(env.STARDUST_RATE_PER_MIN, 0)),
     labels: env.STARDUST_LABELS ? env.STARDUST_LABELS.split(",").map((item) => item.trim()).filter(Boolean) : null,
-    retentionSec: Math.max(0, num(env.STARDUST_RETENTION_SEC, 0)),
+    retentionSec: Math.max(0, num(env.STARDUST_RETENTION_SEC, 7 * 24 * 3600)),
     autoscale: env.STARDUST_AUTOSCALE === "1",
+    callbackAllow: (env.STARDUST_CALLBACK_ALLOW ?? "").split(",").map((item) => item.trim().toLowerCase()).filter(Boolean),
+    memoryMb: Math.max(0, num(env.STARDUST_MEMORY_MB, 0)),
   };
 }
 
