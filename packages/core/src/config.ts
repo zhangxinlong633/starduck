@@ -24,6 +24,12 @@ export type Config = {
   queueListen: boolean;
   queuePort: number;
   queueHost: string;
+  concurrency: number;
+  quota: number;
+  ratePerMin: number;
+  labels: string[] | null;
+  retentionSec: number;
+  autoscale: boolean;
 };
 
 function num(raw: string | undefined, fallback: number): number {
@@ -56,6 +62,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     queueListen: env.STARDUST_QUEUE_LISTEN === "1",
     queuePort: num(env.STARDUST_QUEUE_PORT, 9750),
     queueHost: env.STARDUST_QUEUE_HOST ?? "0.0.0.0",
+    concurrency: Math.max(1, Math.min(32, num(env.STARDUST_CONCURRENCY, 1))),
+    quota: Math.max(0, num(env.STARDUST_QUOTA, 0)),
+    ratePerMin: Math.max(0, num(env.STARDUST_RATE_PER_MIN, 0)),
+    labels: env.STARDUST_LABELS ? env.STARDUST_LABELS.split(",").map((item) => item.trim()).filter(Boolean) : null,
+    retentionSec: Math.max(0, num(env.STARDUST_RETENTION_SEC, 0)),
+    autoscale: env.STARDUST_AUTOSCALE === "1",
   };
 }
 

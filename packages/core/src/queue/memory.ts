@@ -7,9 +7,9 @@ import {
   RQ_TS_POL_MODULO,
   batchQueueIndex,
   normalizeTsOff,
+  interactPri,
   slicePriority,
   tickInsertOffset,
-  wakeupPriority,
   type TdqOffsets,
 } from "../coord/ule.js";
 import type { JobRecord } from "../model.js";
@@ -22,6 +22,8 @@ export type QueueItem = {
   etag: string;
   kind: QueueKind;
   readyAt: number;
+  priority?: number;
+  label?: string | null;
 };
 
 export type QueuePolicy = "ule/rt" | "ule/ts" | "ule/idle";
@@ -30,11 +32,21 @@ export function policyOf(kind: QueueKind): QueuePolicy {
   return kind === "slice" ? "ule/ts" : "ule/rt";
 }
 
+export interface RunQueue {
+  labels?: string[] | null;
+  push(item: QueueItem, now: number): Promise<void>;
+  pop(now: number): Promise<QueueItem | null>;
+  nack(item: QueueItem): Promise<void>;
+  ack(id: string): Promise<void>;
+  extend(id: string, readyAt: number): Promise<void>;
+}
+
 /**
  * 一台机器内存里的 ULE 运行队列。
  * 队头在这里弹出。租约未到期的任务放在一旁，到点再按唤醒放回交互队列。
  */
 export class MemoryRunQueue {
+  labels: string[] | null = null;
   private rt = new Map<number, QueueItem[]>();
   private ts = new Map<number, QueueItem[]>();
   private idle = new Map<number, QueueItem[]>();
@@ -56,10 +68,10 @@ export class MemoryRunQueue {
     });
   }
 
-  pop(now: number, policy?: QueuePolicy): Promise<QueueItem | null> {
+  pop(now: number, policy?: QueuePolicy, labels: string[] | null = this.labels): Promise<QueueItem | null> {
     return this.exclusive(() => {
       this.promote(now);
-      const item = this.choose(now, policy);
+      const item = this.choose(now, policy, labels);
       if (!item) return null;
       this.detach(item.id);
       const leased: QueueItem = { ...item, readyAt: now + item.job.visibilityTimeoutSec * 1000 };
@@ -92,6 +104,21 @@ export class MemoryRunQueue {
     });
   }
 
+  /** 运行队列、尚未到期的等待，以及已经领走但还没确认的任务。 */
+  entries(): Promise<Array<QueueItem & { held: boolean }>> {
+    return this.exclusive(() => {
+      const out: Array<QueueItem & { held: boolean }> = [];
+      for (const bands of [this.rt, this.ts, this.idle]) {
+        for (const rows of bands.values()) {
+          for (const item of rows) out.push({ ...item, held: false });
+        }
+      }
+      for (const item of this.sleep) out.push({ ...item, held: false });
+      for (const item of this.leased.values()) out.push({ ...item, held: true });
+      return out;
+    });
+  }
+
   private promote(now: number): void {
     const due = this.sleep.filter((item) => item.readyAt <= now);
     this.sleep = this.sleep.filter((item) => item.readyAt > now);
@@ -109,34 +136,34 @@ export class MemoryRunQueue {
     }
   }
 
-  private choose(now: number, policy?: QueuePolicy): QueueItem | null {
+  private choose(now: number, policy: QueuePolicy | undefined, labels: string[] | null): QueueItem | null {
     if (!policy || policy === "ule/rt") {
-      const found = this.first(this.rt, 0, PRI_MIN_BATCH - 1);
+      const found = this.first(this.rt, 0, PRI_MIN_BATCH - 1, labels);
       if (found || policy === "ule/rt") return found;
     }
     if (!policy || policy === "ule/ts") {
-      const found = this.chooseTimeshare();
+      const found = this.chooseTimeshare(labels);
       if (found || policy === "ule/ts") return found;
     }
-    if (!policy || policy === "ule/idle") return this.first(this.idle, PRI_MIN_IDLE, PRI_MAX_IDLE);
+    if (!policy || policy === "ule/idle") return this.first(this.idle, PRI_MIN_IDLE, PRI_MAX_IDLE, labels);
     return null;
   }
 
-  private chooseTimeshare(): QueueItem | null {
+  private chooseTimeshare(labels: string[] | null): QueueItem | null {
     for (let i = this.tdq.tsDeqOff; i < RQ_TS_POL_MODULO; i += 1) {
-      const row = this.ts.get(i)?.[0];
+      const row = (this.ts.get(i) ?? []).find((item) => labelOk(item, labels));
       if (row) return row;
     }
     for (let i = 0; i < this.tdq.tsDeqOff; i += 1) {
-      const row = this.ts.get(i)?.[0];
+      const row = (this.ts.get(i) ?? []).find((item) => labelOk(item, labels));
       if (row) return row;
     }
     return null;
   }
 
-  private first(bands: Map<number, QueueItem[]>, from: number, to: number): QueueItem | null {
+  private first(bands: Map<number, QueueItem[]>, from: number, to: number, labels: string[] | null): QueueItem | null {
     for (let pri = from; pri <= to; pri += 1) {
-      const row = bands.get(pri)?.[0];
+      const row = (bands.get(pri) ?? []).find((item) => labelOk(item, labels));
       if (row) return row;
     }
     return null;
@@ -144,7 +171,7 @@ export class MemoryRunQueue {
 
   private place(item: QueueItem): void {
     this.forget(item.id);
-    const pri = item.kind === "slice" ? slicePriority() : wakeupPriority();
+    const pri = item.kind === "slice" ? slicePriority() : interactPri(item.priority ?? item.job.priority ?? 0);
     if (item.kind === "slice") {
       const idx = batchQueueIndex(pri, this.tdq.tsOff, this.tdq.tsDeqOff, false);
       this.band(this.ts, idx).push(item);
@@ -187,6 +214,12 @@ export class MemoryRunQueue {
     );
     return run;
   }
+}
+
+function labelOk(item: QueueItem, labels: string[] | null): boolean {
+  const label = item.label ?? item.job.label ?? null;
+  if (!label) return true;
+  return Boolean(labels?.includes(label));
 }
 
 export function normalizeOwned(pri: number, tdq: TdqOffsets): number {

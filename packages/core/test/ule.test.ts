@@ -1,10 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import {
   PRI_BATCH_RANGE,
+  PRI_MAX_INTERACT,
   PRI_MIN_BATCH,
   PRI_MIN_INTERACT,
   RQ_TS_POL_MODULO,
   batchQueueIndex,
+  interactPri,
   normalizeTsOff,
   queueObjectKey,
   tickInsertOffset,
@@ -13,6 +15,8 @@ import {
 
 describe("ULE 队列", () => {
   it("分时段是 109 级，新任务落在交互优先级", () => {
+    expect(interactPri(-20)).toBe(PRI_MIN_INTERACT);
+    expect(interactPri(20)).toBe(PRI_MAX_INTERACT);
     expect(PRI_BATCH_RANGE).toBe(109);
     expect(RQ_TS_POL_MODULO).toBe(109);
     expect(wakeupPriority()).toBe(PRI_MIN_INTERACT);

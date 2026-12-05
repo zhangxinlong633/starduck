@@ -26,6 +26,14 @@ export function parseSubmit(body: unknown): SubmitInput {
     maxAttempts: optionalInt(raw.maxAttempts, "maxAttempts", 1, 10, 3),
     visibilityTimeoutSec: optionalInt(raw.visibilityTimeoutSec, "visibilityTimeoutSec", 5, 3600, 60),
     payloadText: optionalString(raw.payloadText, "payloadText", 1_000_000),
+    priority: optionalInt(raw.priority, "priority", -20, 20, 0),
+    delaySec: optionalInt(raw.delaySec, "delaySec", 0, 86_400, 0),
+    caller: optionalName(raw.caller, "caller"),
+    dependsOn: optionalIds(raw.dependsOn),
+    callbackUrl: optionalUrl(raw.callbackUrl),
+    label: optionalName(raw.label, "label"),
+    memoryMaxMb: optionalIntOrNull(raw.memoryMaxMb, "memoryMaxMb", 1, 65536),
+    cpuMaxSec: optionalIntOrNull(raw.cpuMaxSec, "cpuMaxSec", 1, 86_400),
   };
 }
 
@@ -113,6 +121,34 @@ function optionalString(value: unknown, name: string, max: number): string | nul
   if (value === undefined || value === null) return null;
   if (typeof value !== "string" || value.length > max) throw new HttpError(400, `${name} 太长`);
   return value;
+}
+
+function optionalName(value: unknown, name: string): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string" || !NAME.test(value)) throw new HttpError(400, `${name} 不合法`);
+  return value;
+}
+
+function optionalIds(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 16) throw new HttpError(400, "dependsOn 最多 16 个任务");
+  return value.map((item, index) => {
+    if (typeof item !== "string" || !/^job_[A-Za-z0-9_]+$/.test(item)) throw new HttpError(400, `dependsOn[${index}] 不合法`);
+    return item;
+  });
+}
+
+function optionalUrl(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string" || value.length > 500 || !/^https?:\/\//.test(value)) {
+    throw new HttpError(400, "callbackUrl 要以 http:// 或 https:// 开头");
+  }
+  return value;
+}
+
+function optionalIntOrNull(value: unknown, name: string, min: number, max: number): number | null {
+  if (value === undefined || value === null) return null;
+  return optionalInt(value, name, min, max, min);
 }
 
 function optionalInt(value: unknown, name: string, min: number, max: number, fallback: number): number {

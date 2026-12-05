@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { PRI_MIN_BATCH, PRI_MAX_BATCH } from "../coord/ule.js";
+import type { JobRecord } from "../model.js";
+import type { ObjectStore } from "../s3/store.js";
 import { MemoryRunQueue, policyOf, type QueueItem, type QueueKind, type QueuePolicy } from "./memory.js";
+
+type SavedItem = { id: string; kind: QueueKind; readyAt: number; held: boolean };
+
+type Snapshot = { schema: 1; nodeId: string; items: SavedItem[] };
 
 export type QueuePeer = { id: string; url: string };
 
@@ -44,6 +50,7 @@ export function policyFor(kind: QueueKind): QueuePolicy {
  * 副本在后继上。本机是主键时直接改内存，否则发到后继。
  */
 export class ChordQueue {
+  labels: string[] | null = null;
   private server: ReturnType<typeof createServer> | null = null;
   private listening = false;
 
@@ -73,14 +80,15 @@ export class ChordQueue {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 
-  push(item: QueueItem, now: number): Promise<void> {
-    return this.send(policyFor(item.kind), "push", { item, now });
+  async push(item: QueueItem, now: number): Promise<void> {
+    await this.send(policyFor(item.kind), "push", { item, now });
   }
 
   async pop(now: number): Promise<QueueItem | null> {
+    const labels = this.labels;
     for (const policy of ["ule/rt", "ule/ts", "ule/idle"] as const) {
       try {
-        const body = (await this.send(policy, "pop", { now, policy })) as { item?: QueueItem | null };
+        const body = (await this.send(policy, "pop", { now, policy, labels })) as { item?: QueueItem | null };
         if (body?.item) return body.item;
       } catch {
         const replica = replicaOf(this.peers, policy);
@@ -92,8 +100,8 @@ export class ChordQueue {
     return null;
   }
 
-  nack(item: QueueItem): Promise<void> {
-    return this.send(policyFor(item.kind), "nack", { item });
+  async nack(item: QueueItem): Promise<void> {
+    await this.send(policyFor(item.kind), "nack", { item });
   }
 
   async ack(id: string): Promise<void> {
@@ -106,6 +114,66 @@ export class ChordQueue {
     await Promise.all(
       (["ule/rt", "ule/ts", "ule/idle"] as const).map((policy) => this.send(policy, "extend", { id, readyAt, policy })),
     );
+  }
+
+  async persist(objects: ObjectStore, bucket: string): Promise<number> {
+    if (!this.listening) return 0;
+    const items = await this.local.entries();
+    const snapshot: Snapshot = {
+      schema: 1,
+      nodeId: this.selfId,
+      items: items.map((item) => ({
+        id: item.id,
+        kind: item.kind,
+        readyAt: item.readyAt,
+        held: item.held,
+      })),
+    };
+    await objects.put(bucket, snapshotKey(this.selfId), Buffer.from(JSON.stringify(snapshot)));
+    return snapshot.items.length;
+  }
+
+  async restore(objects: ObjectStore, bucket: string, now: number): Promise<number> {
+    if (!this.listening) return 0;
+    const stored = await objects.get(bucket, snapshotKey(this.selfId));
+    if (!stored) return 0;
+    let snapshot: Snapshot;
+    try {
+      snapshot = JSON.parse(stored.body.toString("utf8")) as Snapshot;
+    } catch {
+      return 0;
+    }
+    let restored = 0;
+    for (const saved of snapshot.items ?? []) {
+      const loaded = await readRecord(objects, bucket, saved.id);
+      if (!loaded) continue;
+      let job = loaded.job;
+      let etag = loaded.etag;
+      if (job.status === "succeeded" || job.status === "failed" || job.status === "cancelled") continue;
+      if (job.status === "running") {
+        const queued: JobRecord = {
+          ...job,
+          status: "queued",
+          lease: null,
+          queueKey: null,
+          updatedAt: new Date(now).toISOString(),
+        };
+        try {
+          const written = await objects.put(bucket, recordPath(saved.id), Buffer.from(JSON.stringify(queued)), {
+            ifMatch: etag,
+          });
+          job = queued;
+          etag = written.etag;
+        } catch {
+          continue;
+        }
+      }
+      if (job.status !== "queued") continue;
+      const readyAt = saved.held || saved.readyAt <= now ? 0 : saved.readyAt;
+      await this.push({ id: saved.id, job, etag, kind: saved.kind, readyAt }, now);
+      restored += 1;
+    }
+    return restored;
   }
 
   private owns(policy: QueuePolicy): boolean {
@@ -140,6 +208,7 @@ export class ChordQueue {
       item?: QueueItem;
       now?: number;
       policy?: QueuePolicy;
+      labels?: string[] | null;
       id?: string;
       readyAt?: number;
     };
@@ -148,7 +217,7 @@ export class ChordQueue {
       return { ok: true };
     }
     if (op === "pop") {
-      const item = await this.local.pop(body.now ?? Date.now(), body.policy);
+      const item = await this.local.pop(body.now ?? Date.now(), body.policy, body.labels ?? null);
       return { item };
     }
     if (op === "nack" && body.item) {
@@ -227,7 +296,29 @@ function readBody(req: IncomingMessage): Promise<unknown> {
   });
 }
 
-export function kindForPriority(pri: number): QueueKind {
+export function snapshotKey(nodeId: string): string {
+  return `queue/snapshot/${nodeId}.json`;
+}
+
+function recordPath(id: string): string {
+  return `jobs/${id}/record.json`;
+}
+
+async function readRecord(
+  objects: ObjectStore,
+  bucket: string,
+  id: string,
+): Promise<{ job: JobRecord; etag: string } | null> {
+  const obj = await objects.get(bucket, recordPath(id));
+  if (!obj) return null;
+  try {
+    return { job: JSON.parse(obj.body.toString("utf8")) as JobRecord, etag: obj.etag };
+  } catch {
+    return null;
+  }
+}
+
+function kindForPriority(pri: number): QueueKind {
   if (pri >= PRI_MIN_BATCH && pri <= PRI_MAX_BATCH) return "slice";
   return "wakeup";
 }

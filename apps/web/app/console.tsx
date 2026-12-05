@@ -353,7 +353,13 @@ function Submit() {
         ev.preventDefault();
         const fd = new FormData(ev.currentTarget);
         const key = String(fd.get("idempotencyKey") || `ui-${Date.now().toString(36)}`);
-        const body: Record<string, unknown> = { idempotencyKey: key, timeoutSec: Number(fd.get("timeoutSec") || 120), maxAttempts: 1 };
+        const body: Record<string, unknown> = {
+          idempotencyKey: key,
+          timeoutSec: Number(fd.get("timeoutSec") || 120),
+          maxAttempts: 1,
+          priority: Number(fd.get("priority") || 0),
+          delaySec: Number(fd.get("delaySec") || 0),
+        };
         if (mode === "command") {
           const command = String(fd.get("command") || "").split(/\s+/).filter(Boolean);
           if (command.length) body.command = command;
@@ -405,6 +411,8 @@ function Submit() {
         )}
         <label>幂等键</label><input name="idempotencyKey" />
         <label>超时（秒）</label><input name="timeoutSec" defaultValue="120" />
+        <label>优先级（-20–20，越小越先）</label><input name="priority" defaultValue="0" />
+        <label>延迟（秒）</label><input name="delaySec" defaultValue="0" />
         <p className="row" style={{ marginTop: 12 }}><button type="submit">提交</button><span className="muted">{msg}</span></p>
       </form>
     </section>

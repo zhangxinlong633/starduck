@@ -93,6 +93,8 @@ export function createStardustMcpServer(jobs: JobStore, catalog: Catalog): McpSe
       maxAttempts: z.number().int().optional(),
       visibilityTimeoutSec: z.number().int().optional(),
       payloadText: z.string().optional(),
+      priority: z.number().int().optional().describe("和 FreeBSD nice 一样，-20 到 20，越小越先跑"),
+      delaySec: z.number().int().optional().describe("延迟这么多秒再跑"),
     },
     write,
     async (args) => {
@@ -111,6 +113,8 @@ export function createStardustMcpServer(jobs: JobStore, catalog: Catalog): McpSe
         maxAttempts: optNum(args, "maxAttempts"),
         visibilityTimeoutSec: optNum(args, "visibilityTimeoutSec"),
         payloadText: optStr(args, "payloadText"),
+        priority: optNum(args, "priority"),
+        delaySec: optNum(args, "delaySec"),
       });
       if (input.program) {
         const found = input.program.version
@@ -169,6 +173,7 @@ export function createStardustMcpServer(jobs: JobStore, catalog: Catalog): McpSe
       maxAttempts: job.maxAttempts,
       visibilityTimeoutSec: job.visibilityTimeoutSec,
       payloadText,
+      priority: job.priority,
     });
     return { job: publicJob(result.job), created: result.created };
   });

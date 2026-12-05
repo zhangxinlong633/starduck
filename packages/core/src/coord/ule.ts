@@ -67,6 +67,17 @@ export function wakeupPriority(): number {
   return PRI_MIN_INTERACT;
 }
 
+/**
+ * 调用方优先级和 FreeBSD nice 一样：-20 到 20，越小越先跑，默认 0。
+ * 换算用 ULE 的 SCHED_PRI_NICE，再放进交互段。内部序号仍然是 0 最高。
+ */
+export function interactPri(priority: number): number {
+  const nice = Math.max(PRIO_MIN, Math.min(PRIO_MAX, Math.trunc(priority)));
+  const offset = Math.floor(((nice - PRIO_MIN) * 5) / 4);
+  const span = PRI_MAX_INTERACT - PRI_MIN_INTERACT;
+  return PRI_MIN_INTERACT + Math.round((offset / SCHED_PRI_NRESV) * span);
+}
+
 export function slicePriority(): number {
   return PRI_MIN_BATCH;
 }

@@ -11,7 +11,7 @@ import {
   timeshareStartAfter,
   wakeupPriority,
 } from "./ule.js";
-import { LeaseLost, PreconditionFailed, StorageError } from "../errors.js";
+import { HttpError, LeaseLost, PreconditionFailed, StorageError } from "../errors.js";
 import {
   claimable,
   isTerminal,
@@ -22,6 +22,7 @@ import {
   type QueueMarker,
   type SubmitInput,
 } from "../model.js";
+import { ChordQueue } from "../queue/chord.js";
 import { MemoryRunQueue, type QueueItem, type RunQueue } from "../queue/memory.js";
 import type { ObjectStore } from "../s3/store.js";
 
@@ -33,6 +34,9 @@ export type JobStoreOptions = {
   clock?: Clock;
   retryDelayMs?: (attempt: number) => number;
   queue?: RunQueue;
+  quota?: number;
+  ratePerMin?: number;
+  labels?: string[] | null;
 };
 
 const defaultRetryDelay = (attempt: number) => Math.min(30_000, 1000 * 2 ** Math.max(0, attempt - 1));
@@ -47,6 +51,10 @@ export class JobStore {
   private sleepCheckAt = 0;
   private lastTickAt = 0;
   private queue: RunQueue;
+  private quota: number;
+  private ratePerMin: number;
+  private workerLabels: string[] | null;
+  private rateHits = new Map<string, number[]>();
 
   constructor(opts: JobStoreOptions) {
     this.objects = opts.objects;
@@ -54,14 +62,29 @@ export class JobStore {
     this.clock = opts.clock ?? (() => Date.now());
     this.retryDelayMs = opts.retryDelayMs ?? defaultRetryDelay;
     this.queue = opts.queue ?? new MemoryRunQueue();
+    this.quota = Math.max(0, opts.quota ?? 0);
+    this.ratePerMin = Math.max(0, opts.ratePerMin ?? 0);
+    this.workerLabels = opts.labels ?? null;
+    this.queue.labels = this.workerLabels;
   }
 
   async open(): Promise<void> {
     await this.objects.ensureBucket(this.bucket);
   }
 
+  async persistQueue(): Promise<number> {
+    if (!isChord(this.queue)) return 0;
+    return this.queue.persist(this.objects, this.bucket);
+  }
+
+  async restoreQueue(): Promise<number> {
+    if (!isChord(this.queue)) return 0;
+    return this.queue.restore(this.objects, this.bucket, this.clock());
+  }
+
   async submit(input: SubmitInput): Promise<{ job: JobRecord; created: boolean }> {
     const now = this.clock();
+    this.hitRate(input.caller?.trim() || "*");
     const idempotencyKey = idempotencyObjectKey(input.idempotencyKey);
     let jobId = newJobId(now);
     let createdSlot = false;
@@ -107,7 +130,11 @@ export class JobStore {
       throw err;
     }
     this.owned.set(jobId, { etag, job: record });
-    await this.queue.push({ id: jobId, job: record, etag, kind: "wakeup", readyAt: now }, now);
+    await this.charge(record.caller);
+    const deps = await this.dependencyGate(record);
+    if (deps === "wait" || deps === "failed") return { job: await this.get(jobId) ?? record, created: createdSlot };
+    const readyAt = now + Math.max(0, input.delaySec ?? 0) * 1000;
+    await this.queue.push({ id: jobId, job: record, etag, kind: "wakeup", readyAt, priority: record.priority, label: record.label }, now);
     return { job: record, created: createdSlot };
   }
 
@@ -135,13 +162,19 @@ export class JobStore {
   async claim(workerId: string): Promise<{ job: JobRecord; token: string } | null> {
     const now = this.clock();
     for (let i = 0; i < 8; i += 1) {
-      const item = await this.queue.pop(now);
+      const item = await this.popNext(now);
       if (!item) return null;
       const taken = await this.takeQueued(item, workerId, now);
       if (taken === "skip") continue;
       return taken;
     }
     return null;
+  }
+
+  private popNext(now: number): Promise<QueueItem | null> {
+    if (this.queue instanceof MemoryRunQueue) return this.queue.pop(now, undefined, this.workerLabels);
+    if (this.queue instanceof ChordQueue) this.queue.labels = this.workerLabels;
+    return this.queue.pop(now);
   }
 
   private async takeQueued(
@@ -238,6 +271,7 @@ export class JobStore {
         await this.queue.ack(id);
         await this.objects.delete(this.bucket, next.errorKey);
         await this.putAttempt(next, "succeeded", null);
+        await this.finish(next, now);
         return next;
       } catch (err) {
         if (!(err instanceof PreconditionFailed)) throw err;
@@ -261,6 +295,7 @@ export class JobStore {
     await this.queue.ack(id);
     await this.objects.delete(this.bucket, job.errorKey);
     await this.putAttempt(job, "succeeded", null);
+    await this.finish(job, now);
     return job;
   }
 
@@ -288,7 +323,9 @@ export class JobStore {
     await this.queue.ack(id);
     if (!giveUp) {
       const etag = this.owned.get(id)?.etag ?? "";
-      await this.queue.push({ id, job, etag, kind: "slice", readyAt }, now);
+      await this.queue.push({ id, job, etag, kind: "slice", readyAt, priority: job.priority, label: job.label }, now);
+    } else {
+      await this.finish(job, now);
     }
     return job;
   }
@@ -308,6 +345,7 @@ export class JobStore {
       };
       if (await this.cas(loaded, next)) {
         await this.queue.ack(id);
+        await this.release(loaded.value.caller);
         return next;
       }
     }
@@ -347,13 +385,158 @@ export class JobStore {
     await this.putJson(`jobs/${job.id}/attempts/${job.attempt}.json`, row);
   }
 
+  private hitRate(caller: string): void {
+    if (this.ratePerMin <= 0) return;
+    const now = this.clock();
+    const hits = (this.rateHits.get(caller) ?? []).filter((at) => now - at < 60_000);
+    if (hits.length >= this.ratePerMin) throw new HttpError(429, "超过提交速率");
+    hits.push(now);
+    this.rateHits.set(caller, hits);
+  }
+
+  private async charge(caller: string | null): Promise<void> {
+    if (this.quota <= 0 || !caller) return;
+    const key = `quota/${caller}`;
+    for (let i = 0; i < 5; i += 1) {
+      const current = await this.readJson<{ n: number }>(key);
+      const n = current?.value.n ?? 0;
+      if (n >= this.quota) throw new HttpError(429, "超过调用方配额");
+      try {
+        await this.putJson(key, { n: n + 1 }, current ? { ifMatch: current.etag } : { ifNoneMatch: "*" });
+        return;
+      } catch (err) {
+        if (!(err instanceof PreconditionFailed)) throw err;
+      }
+    }
+    throw new HttpError(429, "配额忙，请再试");
+  }
+
+  private async release(caller: string | null): Promise<void> {
+    if (this.quota <= 0 || !caller) return;
+    const key = `quota/${caller}`;
+    const current = await this.readJson<{ n: number }>(key);
+    if (!current) return;
+    try {
+      await this.putJson(key, { n: Math.max(0, current.value.n - 1) }, { ifMatch: current.etag });
+    } catch (err) {
+      if (!(err instanceof PreconditionFailed)) throw err;
+    }
+  }
+
+  private async dependencyGate(job: JobRecord): Promise<"go" | "wait" | "failed"> {
+    const deps = job.dependsOn ?? [];
+    if (deps.length === 0) return "go";
+    for (const dep of deps) {
+      const other = await this.get(dep);
+      if (!other) throw new HttpError(400, `依赖不存在: ${dep}`);
+      if (other.status === "failed" || other.status === "cancelled") {
+        const failed: JobRecord = { ...job, status: "failed", lastError: `依赖 ${dep} 没有成功`, updatedAt: new Date(this.clock()).toISOString() };
+        await this.putJson(recordKey(job.id), failed);
+        await this.release(job.caller);
+        return "failed";
+      }
+      if (other.status !== "succeeded") await this.putJson(`wait/${dep}/${job.id}`, { jobId: job.id });
+    }
+    const pending = [];
+    for (const dep of deps) {
+      const other = await this.get(dep);
+      if (!other || other.status !== "succeeded") pending.push(dep);
+    }
+    return pending.length === 0 ? "go" : "wait";
+  }
+
+  private async finish(job: JobRecord, now: number): Promise<void> {
+    await this.release(job.caller);
+    if (job.status === "succeeded") await this.releaseDependents(job.id, now);
+    if (job.status === "failed") await this.failDependents(job.id);
+  }
+
+  private async releaseDependents(depId: string, now: number): Promise<void> {
+    const keys = await this.listKeys(`wait/${depId}/`);
+    for (const key of keys) {
+      const childId = key.split("/").pop() ?? "";
+      const loaded = await this.readJson<JobRecord>(recordKey(childId));
+      await this.objects.delete(this.bucket, key);
+      if (!loaded || loaded.value.status !== "queued") continue;
+      const deps = loaded.value.dependsOn ?? [];
+      let ready = true;
+      for (const dep of deps) {
+        const other = await this.get(dep);
+        if (!other || other.status !== "succeeded") ready = false;
+      }
+      if (!ready) {
+        for (const dep of deps) {
+          const other = await this.get(dep);
+          if (other && other.status !== "succeeded") await this.putJson(`wait/${dep}/${childId}`, { jobId: childId });
+        }
+        continue;
+      }
+      await this.queue.push({
+        id: childId,
+        job: loaded.value,
+        etag: loaded.etag,
+        kind: "wakeup",
+        readyAt: now,
+        priority: loaded.value.priority,
+        label: loaded.value.label,
+      }, now);
+    }
+  }
+
+  private async failDependents(depId: string): Promise<void> {
+    const keys = await this.listKeys(`wait/${depId}/`);
+    for (const key of keys) {
+      const childId = key.split("/").pop() ?? "";
+      const loaded = await this.readJson<JobRecord>(recordKey(childId));
+      await this.objects.delete(this.bucket, key);
+      if (!loaded || loaded.value.status !== "queued") continue;
+      const failed: JobRecord = {
+        ...loaded.value,
+        status: "failed",
+        lastError: `依赖 ${depId} 没有成功`,
+        updatedAt: new Date(this.clock()).toISOString(),
+      };
+      await this.putJson(recordKey(childId), failed, { ifMatch: loaded.etag });
+      await this.release(loaded.value.caller);
+    }
+  }
+
+  async setDrain(workerId: string, on: boolean): Promise<void> {
+    const key = drainKey(workerId);
+    if (on) await this.putJson(key, { on: true });
+    else await this.objects.delete(this.bucket, key);
+  }
+
+  async draining(workerId: string): Promise<boolean> {
+    const obj = await this.objects.get(this.bucket, drainKey(workerId));
+    return Boolean(obj);
+  }
+
+  async prune(olderThanMs: number, limit = 20): Promise<number> {
+    if (olderThanMs <= 0) return 0;
+    const now = this.clock();
+    const jobs = await this.list({ limit: 100 });
+    let removed = 0;
+    for (const job of jobs) {
+      if (removed >= limit) break;
+      if (job.status !== "succeeded" && job.status !== "failed" && job.status !== "cancelled") continue;
+      if (now - Date.parse(job.updatedAt) < olderThanMs) continue;
+      await this.objects.delete(this.bucket, recordKey(job.id));
+      await this.objects.delete(this.bucket, job.logKey);
+      await this.objects.delete(this.bucket, job.resultKey);
+      await this.objects.delete(this.bucket, job.errorKey);
+      removed += 1;
+    }
+    return removed;
+  }
+
   private async ensureQueued(job: JobRecord): Promise<void> {
     if (job.status !== "queued") return;
     const loaded = await this.readJson<JobRecord>(recordKey(job.id));
     if (!loaded || loaded.value.status !== "queued") return;
     const now = this.clock();
     await this.queue.push(
-      { id: job.id, job: loaded.value, etag: loaded.etag, kind: "wakeup", readyAt: now },
+      { id: job.id, job: loaded.value, etag: loaded.etag, kind: "wakeup", readyAt: now, priority: loaded.value.priority ?? 0 },
       now,
     );
   }
@@ -571,6 +754,10 @@ export class JobStore {
   }
 }
 
+function isChord(queue: RunQueue): queue is ChordQueue {
+  return queue instanceof ChordQueue;
+}
+
 function newJobId(now: number): string {
   return `job_${now.toString(36)}_${randomBytes(4).toString("hex")}`;
 }
@@ -603,6 +790,14 @@ function newRecord(id: string, input: SubmitInput, now: number): JobRecord {
     resultKey: `jobs/${id}/result`,
     errorKey: `jobs/${id}/error`,
     queueKey: null,
+    priority: Math.max(-20, Math.min(20, Math.trunc(input.priority ?? 0))),
+    notBefore: (input.delaySec ?? 0) > 0 ? new Date(now + (input.delaySec ?? 0) * 1000).toISOString() : null,
+    caller: input.caller?.trim() || null,
+    dependsOn: input.dependsOn ?? [],
+    callbackUrl: input.callbackUrl ?? null,
+    label: input.label ?? null,
+    memoryMaxMb: input.memoryMaxMb ?? null,
+    cpuMaxSec: input.cpuMaxSec ?? null,
   };
 }
 
@@ -622,4 +817,9 @@ const TDQ_KEY = "queue/meta/tdq.json";
 
 function legacyQueueKey(id: string): string {
   return `queue/${id}`;
+}
+
+function drainKey(workerId: string): string {
+  const safe = workerId.replace(/[^\w.-]/g, "_").slice(0, 120) || "worker";
+  return `workers/${safe}/drain`;
 }

@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { HttpError } from "../errors.js";
 import { Catalog, PROGRAM_RUNTIMES, type ProgramKind, type ProgramRuntime } from "../coord/catalog.js";
+import type { CronStore } from "../coord/cron.js";
 import type { JobStore } from "../coord/store.js";
 import type { IsolationMode, JobStatus } from "../model.js";
 import { publicJob } from "./public.js";
@@ -16,6 +17,7 @@ export type AppDeps = {
   publicUrl: string;
   /** 空字符串表示开发模式，不检查调用方。 */
   token?: string;
+  cron?: CronStore;
 };
 
 export type Incoming = {
@@ -155,6 +157,50 @@ async function route(deps: AppDeps, req: Incoming): Promise<HttpResult> {
     return json(200, { job: publicJob(found) });
   }
   if (method === "GET" && path === "/v1/workers") return json(200, { workers: await deps.catalog.workers() });
+  const workerDrain = path.match(/^\/v1\/workers\/([^/]+)\/drain$/);
+  if (workerDrain) {
+    const id = decodeURIComponent(workerDrain[1] ?? "");
+    if (method === "POST") {
+      await deps.jobs.setDrain(id, true);
+      return json(200, { id, drain: true });
+    }
+    if (method === "DELETE") {
+      await deps.jobs.setDrain(id, false);
+      return json(200, { id, drain: false });
+    }
+  }
+  if (path === "/v1/cron") {
+    if (!deps.cron) return json(404, { error: "没有定时任务", code: "NotFound" });
+    if (method === "GET") return json(200, { crons: await deps.cron.list() });
+    if (method === "POST") {
+      const raw = req.body as Record<string, unknown>;
+      const id = typeof raw?.id === "string" && raw.id ? raw.id : `cron_${Date.now().toString(36)}`;
+      const intervalSec = typeof raw?.intervalSec === "number" ? raw.intervalSec : 60;
+      if (!Number.isInteger(intervalSec) || intervalSec < 1 || intervalSec > 86_400) {
+        return json(400, { error: "intervalSec 要是 1 到 86400 的整数", code: "BadRequest" });
+      }
+      const cron = {
+        schema: 1 as const,
+        id,
+        intervalSec,
+        shell: typeof raw?.shell === "string" ? raw.shell : null,
+        command: Array.isArray(raw?.command) ? raw.command.filter((item) => typeof item === "string") : null,
+        program: typeof raw?.program === "string" ? raw.program : null,
+        lastRunAt: 0,
+      };
+      if ([cron.shell, cron.command, cron.program].filter(Boolean).length !== 1) {
+        return json(400, { error: "program、shell、command 要且只能给一个", code: "BadRequest" });
+      }
+      await deps.cron.save(cron);
+      return json(201, { cron });
+    }
+  }
+  const cronOne = path.match(/^\/v1\/cron\/([^/]+)$/);
+  if (cronOne && method === "DELETE") {
+    if (!deps.cron) return json(404, { error: "没有定时任务", code: "NotFound" });
+    await deps.cron.remove(decodeURIComponent(cronOne[1] ?? ""));
+    return json(200, { ok: true });
+  }
   if (method === "GET" && path === "/v1/data") return json(200, { keys: await deps.catalog.listData(req.searchParams.get("prefix") || "data/") });
   if (path === "/v1/data/object") return dataObject(deps, method, req);
   const kvItem = path.match(/^\/v1\/kv\/([^/]+)\/item$/);
@@ -259,6 +305,8 @@ async function resubmit(deps: AppDeps, id: string, body: unknown): Promise<HttpR
     maxAttempts: job.maxAttempts,
     visibilityTimeoutSec: job.visibilityTimeoutSec,
     payloadText,
+    priority: job.priority,
+    delaySec: 0,
   });
   return json(result.created ? 201 : 200, { job: publicJob(result.job), created: result.created });
 }

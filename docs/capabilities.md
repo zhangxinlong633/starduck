@@ -24,7 +24,11 @@ JSON。`STARDUST_TOKEN` 为空时不检查调用方。设了以后，除 `/healt
 | `GET` `PUT` | `/v1/data/object` | 读、写一个数据对象 |
 | `GET` `PUT` `DELETE` | `/v1/kv/:namespace` | KV |
 
-提交字段：`idempotencyKey`、`program`、`programVersion`、`args`、`shell`、`command`、`llmBaseUrl`、`llmModel`、`llmApiKey`、`env`、`timeoutSec`、`maxAttempts`、`visibilityTimeoutSec`、`payloadText`。
+提交字段：`idempotencyKey`、`program`、`programVersion`、`args`、`shell`、`command`、`llmBaseUrl`、`llmModel`、`llmApiKey`、`env`、`timeoutSec`、`maxAttempts`、`visibilityTimeoutSec`、`payloadText`、`priority`、`delaySec`、`caller`、`dependsOn`、`callbackUrl`、`label`、`memoryMaxMb`、`cpuMaxSec`。
+
+`priority` 和 FreeBSD 的 nice 一样，是 -20 到 20，越小越先跑，默认 0。`delaySec` 是延迟多少秒再进入可领取状态，默认 0，最长一天。`caller` 用来计配额。`dependsOn` 是要等成功的任务 id。`callbackUrl` 在结束时 POST。`label` 只交给带同样标签的 worker。`memoryMaxMb` 和 `cpuMaxSec` 在 Linux 上用 prlimit 限制子进程。
+
+`POST /v1/cron` 用 `intervalSec` 反复入队。`POST /v1/workers/:id/drain` 让那台机器不再领新任务，`DELETE` 恢复。
 
 `args` 是数组。一句提示词是一项，不要按空格拆开，也不要和 LLM 地址混在一起。`YOUR_DEEPSEEK_API_KEY` 这类占位符不会当成密钥。返回的任务把 `llm.apiKey` 置空。
 
@@ -42,6 +46,12 @@ JSON。`STARDUST_TOKEN` 为空时不检查调用方。设了以后，除 `/healt
 | `STARDUST_TOKEN` | 空 | 调用方令牌。空就是开发模式 |
 | `STARDUST_WORKER_ID` | 主机名和 pid | 租约主人 |
 | `STARDUST_POLL_MS` | `500` | 领取间隔 |
+| `STARDUST_CONCURRENCY` | `1` | 一台 worker 同时跑几个任务，最多 32 |
+| `STARDUST_AUTOSCALE` | 未设置 | `1` 时并发从 1 涨到 `STARDUST_CONCURRENCY` |
+| `STARDUST_QUOTA` | `0` | 每个 `caller` 同时未结束的任务数，0 是不限制 |
+| `STARDUST_RATE_PER_MIN` | `0` | 每个调用方每分钟最多提交多少条，0 是不限制 |
+| `STARDUST_LABELS` | 空 | worker 能领的标签，逗号分开。空标签的任务谁都能领 |
+| `STARDUST_RETENTION_SEC` | `0` | 成功、失败、取消的记录保留多久，0 是一直留着 |
 | `STARDUST_CACHE` | 系统临时目录下的 `stardust-cache` | 程序缓存 |
 | `STARDUST_REQUIRE_S3DFS` | 未设置 | `1` 时连不上就失败 |
 | `STARDUST_SKIP_SEED` | 未设置 | `1` 时不登记示例 `neo` |

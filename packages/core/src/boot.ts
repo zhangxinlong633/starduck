@@ -1,6 +1,7 @@
 import { loadConfig, type Config } from "./config.js";
 import { Catalog } from "./coord/catalog.js";
 import { JobStore } from "./coord/store.js";
+import { CronStore } from "./coord/cron.js";
 import { ChordQueue } from "./queue/chord.js";
 import { seedNeoProgram } from "./sample/neo.js";
 import { S3ObjectStore } from "./s3/client.js";
@@ -11,6 +12,7 @@ export type Connected = {
   cfg: Config;
   jobs: JobStore;
   catalog: Catalog;
+  cron: CronStore;
   endpoint: string;
   fallback: boolean;
 };
@@ -23,10 +25,22 @@ export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise
     queue = new ChordQueue(cfg.queuePeers, cfg.nodeId);
     if (cfg.queueListen) await queue.listen(cfg.queuePort, cfg.queueHost);
   }
-  const jobs = new JobStore({ objects: connected.store, bucket: cfg.bucket, queue });
+  const jobs = new JobStore({
+    objects: connected.store,
+    bucket: cfg.bucket,
+    queue,
+    quota: cfg.quota,
+    ratePerMin: cfg.ratePerMin,
+    labels: cfg.labels,
+  });
   const catalog = new Catalog(connected.store, cfg.bucket);
+  const cron = new CronStore(connected.store, cfg.bucket);
   await jobs.open();
-  return { cfg, jobs, catalog, endpoint: connected.endpoint, fallback: connected.fallback };
+  if (cfg.queueListen) {
+    const restored = await jobs.restoreQueue();
+    if (restored > 0) console.log(`从 s3dfs 恢复了 ${restored} 个队列任务`);
+  }
+  return { cfg, jobs, catalog, cron, endpoint: connected.endpoint, fallback: connected.fallback };
 }
 
 export async function seedSample(catalog: Catalog, log: (line: string) => void = console.error): Promise<void> {

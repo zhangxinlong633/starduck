@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
-import { HttpError } from "../errors.js";
+import { HttpError, PreconditionFailed } from "../errors.js";
 import type { ObjectStore } from "../s3/store.js";
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -208,6 +208,17 @@ export class Catalog {
 
   async putData(key: string, body: Buffer): Promise<void> {
     await this.objects.put(this.bucket, checkDataKey(key), body);
+  }
+
+  /** 已有对象时不覆盖，调用方把后写的内容放到 conflicts。 */
+  async putDataNew(key: string, body: Buffer): Promise<boolean> {
+    try {
+      await this.objects.put(this.bucket, checkDataKey(key), body, { ifNoneMatch: "*" });
+      return true;
+    } catch (err) {
+      if (err instanceof PreconditionFailed) return false;
+      throw err;
+    }
   }
 
   async getData(key: string): Promise<Buffer | null> {

@@ -131,6 +131,23 @@ describe("协调", () => {
     expect(retried?.job.id).toBe(first.job.id);
   });
 
+  it("优先级高的先领，延迟任务到点才领", async () => {
+    const { jobs, advance } = await setup();
+    const low = await jobs.submit(input({ idempotencyKey: "low", priority: 10 }));
+    advance(1);
+    const high = await jobs.submit(input({ idempotencyKey: "high", priority: -10 }));
+    advance(1);
+    const later = await jobs.submit(input({ idempotencyKey: "later", delaySec: 10, priority: -20 }));
+    const first = await jobs.claim("worker-a");
+    expect(first?.job.id).toBe(high.job.id);
+    const second = await jobs.claim("worker-b");
+    expect(second?.job.id).toBe(low.job.id);
+    expect(await jobs.claim("worker-c")).toBeNull();
+    advance(10_000);
+    const third = await jobs.claim("worker-d");
+    expect(third?.job.id).toBe(later.job.id);
+  });
+
   it("领取只看队头，不把整条队列读出来", async () => {
     const { jobs, objects } = await setup();
     for (let i = 0; i < 40; i += 1) {

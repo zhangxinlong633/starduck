@@ -22,6 +22,7 @@ export class RuntimeService implements OnModuleInit {
       endpoint: opened.endpoint,
       publicUrl: opened.cfg.publicUrl,
       token: opened.cfg.token,
+      cron: opened.cron,
     };
   }
 }

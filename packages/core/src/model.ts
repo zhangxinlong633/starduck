@@ -45,6 +45,14 @@ export type JobRecord = {
   resultKey: string;
   errorKey: string;
   queueKey: string | null;
+  priority: number;
+  notBefore: string | null;
+  caller: string | null;
+  dependsOn: string[];
+  callbackUrl: string | null;
+  label: string | null;
+  memoryMaxMb: number | null;
+  cpuMaxSec: number | null;
 };
 
 export type SubmitInput = {
@@ -59,6 +67,14 @@ export type SubmitInput = {
   maxAttempts: number;
   visibilityTimeoutSec: number;
   payloadText: string | null;
+  priority?: number;
+  delaySec?: number;
+  caller?: string | null;
+  dependsOn?: string[];
+  callbackUrl?: string | null;
+  label?: string | null;
+  memoryMaxMb?: number | null;
+  cpuMaxSec?: number | null;
 };
 
 export type IdempotencyRecord = {

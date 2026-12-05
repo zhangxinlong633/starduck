@@ -4,9 +4,14 @@ const opened = await openRuntime();
 if (process.env.STARDUST_SEED === "1") await seedSample(opened.catalog, console.log);
 const isolate = new ProcessIsolate();
 const controller = new AbortController();
+let stopping = false;
 const stop = () => {
+  if (stopping) return;
+  stopping = true;
   controller.abort();
-  setTimeout(() => process.exit(0), 50).unref();
+  setTimeout(() => {
+    void opened.jobs.persistQueue().finally(() => process.exit(0));
+  }, 200);
 };
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
@@ -18,6 +23,10 @@ await runWorker({
   isolate,
   workerId: opened.cfg.workerId,
   pollMs: opened.cfg.pollMs,
+  concurrency: opened.cfg.concurrency,
+  autoscale: opened.cfg.autoscale,
+  retentionSec: opened.cfg.retentionSec,
+  cron: opened.cron,
   signal: controller.signal,
   log: (line) => console.log(line),
   cacheRoot: opened.cfg.cacheDir,

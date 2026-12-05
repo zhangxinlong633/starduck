@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -29,6 +29,7 @@ export class ProcessIsolate {
         env: taskEnv(req, payloadPath, resultPath),
         stdio: ["ignore", "pipe", "pipe"],
       });
+      applyLimits(child, req.job.memoryMaxMb, req.job.cpuMaxSec);
       const killer = () => child.kill("SIGKILL");
       if (req.signal.aborted) killer();
       else req.signal.addEventListener("abort", killer, { once: true });
@@ -74,6 +75,17 @@ export class ProcessIsolate {
       if (owned) await rm(dir, { recursive: true, force: true });
     }
   }
+}
+
+function applyLimits(child: ChildProcess, memoryMaxMb: number | null, cpuMaxSec: number | null): void {
+  if (process.platform !== "linux" || !child.pid) return;
+  if (!memoryMaxMb && !cpuMaxSec) return;
+  const args = ["--pid", String(child.pid)];
+  if (memoryMaxMb) args.push(`--as=${memoryMaxMb * 1024 * 1024}`);
+  if (cpuMaxSec) args.push(`--cpu=${cpuMaxSec}`);
+  const limiter = spawn("prlimit", args, { stdio: "ignore" });
+  limiter.on("error", () => undefined);
+  limiter.unref();
 }
 
 function commandOf(req: RunRequest): string {
