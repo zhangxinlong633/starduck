@@ -1,6 +1,7 @@
 import { HttpError } from "../errors.js";
 import { isPlaceholderApiKey } from "../neo/llm.js";
 import type { LlmSettings, ProgramRef, SubmitInput } from "../model.js";
+import { namespaceName } from "../namespace.js";
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -34,7 +35,18 @@ export function parseSubmit(body: unknown): SubmitInput {
     label: optionalName(raw.label, "label"),
     memoryMaxMb: optionalIntOrNull(raw.memoryMaxMb, "memoryMaxMb", 1, 65536),
     cpuMaxSec: optionalIntOrNull(raw.cpuMaxSec, "cpuMaxSec", 1, 86_400),
+    namespace: readNamespace(raw.namespace),
   };
+}
+
+function readNamespace(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") throw new HttpError(400, "namespace 要是字符串");
+  try {
+    return namespaceName(value);
+  } catch (err) {
+    throw new HttpError(400, err instanceof Error ? err.message : "namespace 不合法");
+  }
 }
 
 function parseProgram(raw: Record<string, unknown>): ProgramRef | null {

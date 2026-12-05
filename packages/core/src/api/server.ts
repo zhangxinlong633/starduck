@@ -299,6 +299,7 @@ async function listJobs(deps: AppDeps, req: Incoming): Promise<HttpResult> {
   const jobs = await deps.jobs.list({
     status: status as JobStatus | undefined,
     program: program || undefined,
+    namespace: req.searchParams.get("namespace") || undefined,
     limit: Number.isInteger(limit) ? Math.min(200, Math.max(1, limit)) : 100,
   });
   return json(200, { jobs: jobs.map(publicJob) });

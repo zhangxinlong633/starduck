@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { jobObjectKey } from "../namespace.js";
 import {
   PRI_MIN_BATCH,
   RQ_TS_POL_MODULO,
@@ -97,7 +98,7 @@ export class JobStore {
     const now = this.clock();
     if (input.callbackUrl) await assertCallbackUrl(input.callbackUrl, this.callbackAllow);
     await this.hitRate(input.caller?.trim() || "*");
-    const idempotencyKey = idempotencyObjectKey(input.idempotencyKey);
+    const idempotencyKey = idempotencyObjectKey(input.namespace ? `${input.namespace}\n${input.idempotencyKey}` : input.idempotencyKey);
     let jobId = newJobId(now);
     let createdSlot = false;
     try {
@@ -126,7 +127,7 @@ export class JobStore {
     }
 
     if (input.payloadText !== null) {
-      await this.objects.put(this.bucket, payloadKey(jobId), Buffer.from(input.payloadText));
+      await this.objects.put(this.bucket, jobObjectKey(input.namespace, jobId, "payload"), Buffer.from(input.payloadText));
     }
     const record = newRecord(jobId, input, now);
     const apiKey = record.llm?.apiKey ?? null;
@@ -144,7 +145,7 @@ export class JobStore {
       throw err;
     }
     this.owned.set(jobId, { etag, job: record });
-    if (apiKey) await this.putJson(secretKey(jobId), { apiKey });
+    if (apiKey) await this.putJson(jobObjectKey(input.namespace, jobId, "secret.json"), { apiKey });
     await this.putJson(`audit/${jobId}.json`, {
       schema: 1,
       id: jobId,
@@ -179,7 +180,7 @@ export class JobStore {
     return counts;
   }
 
-  async list(opts?: { status?: JobRecord["status"]; program?: string; limit?: number }): Promise<JobRecord[]> {
+  async list(opts?: { status?: JobRecord["status"]; program?: string; namespace?: string; limit?: number }): Promise<JobRecord[]> {
     const limit = opts?.limit ?? 100;
     const keys = await this.listKeys("jobs/");
     const records: JobRecord[] = [];
@@ -187,6 +188,7 @@ export class JobStore {
       if (!key.endsWith("/record.json")) continue;
       const loaded = await this.readJson<JobRecord>(key);
       if (!loaded) continue;
+      if (opts?.namespace && (loaded.value.namespace ?? null) !== opts.namespace) continue;
       if (opts?.status && loaded.value.status !== opts.status) continue;
       if (opts?.program && loaded.value.program?.name !== opts.program) continue;
       records.push(loaded.value);
@@ -389,7 +391,8 @@ export class JobStore {
   }
 
   async attempts(id: string): Promise<AttemptRecord[]> {
-    const keys = await this.listKeys(`jobs/${id}/attempts/`);
+    const job = await this.get(id);
+    const keys = await this.listKeys(job ? jobObjectKey(job.namespace, id, "attempts/") : `jobs/${id}/attempts/`);
     const rows: AttemptRecord[] = [];
     for (const key of keys) {
       if (!key.endsWith(".json")) continue;
@@ -418,7 +421,7 @@ export class JobStore {
       error,
       at: job.updatedAt,
     };
-    await this.putJson(`jobs/${job.id}/attempts/${job.attempt}.json`, row);
+    await this.putJson(jobObjectKey(job.namespace, job.id, `attempts/${job.attempt}.json`), row);
   }
 
   private async hitRate(caller: string): Promise<void> {
@@ -854,10 +857,11 @@ function newRecord(id: string, input: SubmitInput, now: number): JobRecord {
     lastError: null,
     exitCode: null,
     isolation: null,
-    payloadKey: input.payloadText !== null ? payloadKey(id) : null,
-    logKey: `jobs/${id}/log`,
-    resultKey: `jobs/${id}/result`,
-    errorKey: `jobs/${id}/error`,
+    payloadKey: input.payloadText !== null ? jobObjectKey(input.namespace, id, "payload") : null,
+    logKey: jobObjectKey(input.namespace, id, "log"),
+    resultKey: jobObjectKey(input.namespace, id, "result"),
+    errorKey: jobObjectKey(input.namespace, id, "error"),
+    namespace: input.namespace ?? null,
     queueKey: null,
     priority: Math.max(-20, Math.min(20, Math.trunc(input.priority ?? 0))),
     notBefore: (input.delaySec ?? 0) > 0 ? new Date(now + (input.delaySec ?? 0) * 1000).toISOString() : null,
