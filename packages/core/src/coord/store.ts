@@ -123,6 +123,7 @@ export class JobStore {
     const existingJob = await this.get(jobId);
     if (existingJob) {
       await this.ensureQueued(existingJob);
+      await this.remember(existingJob);
       return { job: existingJob, created: false };
     }
 
@@ -140,6 +141,7 @@ export class JobStore {
       const raced = await this.get(jobId);
       if (raced) {
         await this.ensureQueued(raced);
+        await this.remember(raced);
         return { job: raced, created: createdSlot };
       }
       throw err;
@@ -170,31 +172,27 @@ export class JobStore {
 
   async counts(): Promise<Record<JobRecord["status"], number>> {
     const counts: Record<JobRecord["status"], number> = { queued: 0, running: 0, succeeded: 0, failed: 0, cancelled: 0 };
-    const keys = await this.listKeys("jobs/");
-    for (const key of keys) {
-      if (!key.endsWith("/record.json")) continue;
-      const loaded = await this.readJson<JobRecord>(key);
-      if (!loaded) continue;
-      counts[loaded.value.status] += 1;
+    for (const row of await this.catalogRows()) {
+      counts[row.status] += 1;
     }
     return counts;
   }
 
   async list(opts?: { status?: JobRecord["status"]; program?: string; namespace?: string; limit?: number }): Promise<JobRecord[]> {
     const limit = opts?.limit ?? 100;
-    const keys = await this.listKeys("jobs/");
+    const rows = (await this.catalogRows()).filter((row) => {
+      if (opts?.namespace && row.namespace !== opts.namespace) return false;
+      if (opts?.status && row.status !== opts.status) return false;
+      if (opts?.program && row.program !== opts.program) return false;
+      return true;
+    });
+    rows.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
     const records: JobRecord[] = [];
-    for (const key of keys) {
-      if (!key.endsWith("/record.json")) continue;
-      const loaded = await this.readJson<JobRecord>(key);
-      if (!loaded) continue;
-      if (opts?.namespace && (loaded.value.namespace ?? null) !== opts.namespace) continue;
-      if (opts?.status && loaded.value.status !== opts.status) continue;
-      if (opts?.program && loaded.value.program?.name !== opts.program) continue;
-      records.push(loaded.value);
+    for (const row of rows.slice(0, limit)) {
+      const loaded = await this.readJson<JobRecord>(recordKey(row.id));
+      if (loaded) records.push(loaded.value);
     }
-    records.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
-    return records.slice(0, limit);
+    return records;
   }
 
   async claim(workerId: string): Promise<{ job: JobRecord; token: string } | null> {
@@ -597,6 +595,7 @@ export class JobStore {
       await this.objects.delete(this.bucket, job.logKey);
       await this.objects.delete(this.bucket, job.resultKey);
       await this.objects.delete(this.bucket, job.errorKey);
+      await this.forget(job.id);
       removed += 1;
     }
     return removed;
@@ -802,6 +801,75 @@ export class JobStore {
     }
   }
 
+  private async catalogRows(): Promise<CatalogRow[]> {
+    const loaded = await this.readJson<CatalogFile>(CATALOG_KEY);
+    if (loaded?.value.schema === 1 && Array.isArray(loaded.value.rows)) return loaded.value.rows;
+    await this.rebuildCatalog(loaded?.etag ?? null);
+    const again = await this.readJson<CatalogFile>(CATALOG_KEY);
+    if (again?.value.schema === 1 && Array.isArray(again.value.rows)) return again.value.rows;
+    return [];
+  }
+
+  /** 目录不存在时扫一遍记录建索引。之后列表和计数只读这一份。 */
+  private async rebuildCatalog(etag: string | null): Promise<void> {
+    const keys = await this.listKeys("jobs/");
+    const rows: CatalogRow[] = [];
+    for (const key of keys) {
+      if (!key.endsWith("/record.json")) continue;
+      const loaded = await this.readJson<JobRecord>(key);
+      if (loaded) rows.push(catalogRow(loaded.value));
+    }
+    try {
+      await this.putJson(CATALOG_KEY, { schema: 1, rows } satisfies CatalogFile, etag ? { ifMatch: etag } : { ifNoneMatch: "*" });
+    } catch (err) {
+      if (!(err instanceof PreconditionFailed)) throw err;
+    }
+  }
+
+  private async remember(job: JobRecord): Promise<void> {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const loaded = await this.readJson<CatalogFile>(CATALOG_KEY);
+      if (!loaded || loaded.value.schema !== 1 || !Array.isArray(loaded.value.rows)) {
+        await this.rebuildCatalog(loaded?.etag ?? null);
+        continue;
+      }
+      const fresh = await this.readJson<JobRecord>(recordKey(job.id));
+      const use = fresh?.value ?? job;
+      const prev = loaded.value.rows.find((row) => row.id === use.id);
+      if (prev && prev.updatedAt > use.updatedAt) return;
+      const rows = loaded.value.rows.filter((row) => row.id !== use.id);
+      rows.push(catalogRow(use));
+      try {
+        await this.putJson(CATALOG_KEY, { schema: 1, rows } satisfies CatalogFile, { ifMatch: loaded.etag });
+        return;
+      } catch (err) {
+        if (!(err instanceof PreconditionFailed)) throw err;
+      }
+    }
+    throw new StorageError("任务目录写不进去", 503);
+  }
+
+  private async forget(id: string): Promise<void> {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const loaded = await this.readJson<CatalogFile>(CATALOG_KEY);
+      if (!loaded || loaded.value.schema !== 1 || !Array.isArray(loaded.value.rows)) return;
+      if (!loaded.value.rows.some((row) => row.id === id)) return;
+      const still = await this.readJson<JobRecord>(recordKey(id));
+      if (still) {
+        await this.remember(still.value);
+        return;
+      }
+      const rows = loaded.value.rows.filter((row) => row.id !== id);
+      try {
+        await this.putJson(CATALOG_KEY, { schema: 1, rows } satisfies CatalogFile, { ifMatch: loaded.etag });
+        return;
+      } catch (err) {
+        if (!(err instanceof PreconditionFailed)) throw err;
+      }
+    }
+    throw new StorageError("任务目录写不进去", 503);
+  }
+
   private async listKeys(prefix: string): Promise<string[]> {
     const keys: string[] = [];
     let startAfter: string | undefined;
@@ -816,6 +884,7 @@ export class JobStore {
 
   private async putJson(key: string, value: unknown, conditions?: { ifMatch?: string; ifNoneMatch?: string }): Promise<string> {
     const written = await this.objects.put(this.bucket, key, Buffer.from(JSON.stringify(value)), conditions);
+    if (key.endsWith("/record.json") && isJobRecord(value)) await this.remember(value);
     return written.etag;
   }
 
@@ -884,6 +953,36 @@ function secretKey(id: string): string {
 
 function recordKey(id: string): string {
   return `jobs/${id}/record.json`;
+}
+
+const CATALOG_KEY = "meta/job-catalog.json";
+
+type CatalogRow = {
+  id: string;
+  status: JobRecord["status"];
+  createdAt: string;
+  updatedAt: string;
+  program: string | null;
+  namespace: string | null;
+};
+
+type CatalogFile = { schema: 1; rows: CatalogRow[] };
+
+function catalogRow(job: JobRecord): CatalogRow {
+  return {
+    id: job.id,
+    status: job.status,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    program: job.program?.name ?? null,
+    namespace: job.namespace ?? null,
+  };
+}
+
+function isJobRecord(value: unknown): value is JobRecord {
+  if (!value || typeof value !== "object") return false;
+  const row = value as Partial<JobRecord>;
+  return typeof row.id === "string" && typeof row.status === "string" && typeof row.createdAt === "string" && typeof row.updatedAt === "string";
 }
 
 function payloadKey(id: string): string {

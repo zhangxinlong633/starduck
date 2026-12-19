@@ -175,6 +175,31 @@ describe("协调", () => {
     expect(left.keys).toHaveLength(0);
   });
 
+  it("计数读目录，列表只取这一页的记录", async () => {
+    const { jobs, objects } = await setup();
+    for (let i = 0; i < 20; i += 1) {
+      await jobs.submit(input({ idempotencyKey: `cat-${i}` }));
+    }
+    let gets = 0;
+    const original = objects.get.bind(objects);
+    objects.get = async (bucket, key) => {
+      gets += 1;
+      return original(bucket, key);
+    };
+    const counts = await jobs.counts();
+    expect(counts.queued).toBe(20);
+    expect(gets).toBe(1);
+    gets = 0;
+    const page = await jobs.list({ limit: 3 });
+    expect(page).toHaveLength(3);
+    expect(gets).toBe(4);
+    const lease = await jobs.claim("worker-a");
+    const after = await jobs.counts();
+    expect(after.running).toBe(1);
+    expect(after.queued).toBe(19);
+    expect(lease?.job.status).toBe("running");
+  });
+
   it("心跳会把可见性超时往后推", async () => {
     const { jobs, advance } = await setup();
     await jobs.submit(input({ visibilityTimeoutSec: 10 }));
