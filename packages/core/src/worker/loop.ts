@@ -32,6 +32,7 @@ export async function runWorker(opts: {
   restarts?: number;
   callbackAllow?: string[];
   memoryMb?: number;
+  labels?: string[] | null;
 }): Promise<void> {
   const log = opts.log ?? (() => undefined);
   const limit = Math.max(1, opts.concurrency ?? 1);
@@ -48,7 +49,14 @@ export async function runWorker(opts: {
   let usedMb = 0;
   const pending: Promise<void>[] = [];
   const beat = (jobId: string | null) =>
-    opts.catalog?.beat(opts.workerId, jobId, { claimFailures, s3dfsOk, s3dfsMs, startedAt, restarts });
+    opts.catalog?.beat(opts.workerId, jobId, {
+      claimFailures,
+      s3dfsOk,
+      s3dfsMs,
+      startedAt,
+      restarts,
+      labels: opts.labels,
+    });
   while (!opts.signal.aborted) {
     const now = Date.now();
     if (opts.cron && now - lastSide > 1000) {

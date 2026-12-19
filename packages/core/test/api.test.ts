@@ -61,7 +61,7 @@ describe("API", () => {
   });
 
   it("worker 跑完后日志和结果在对象里", async () => {
-    const { app, jobs } = await harness();
+    const { app, jobs, catalog } = await harness();
     const created = await app.request("/v1/jobs", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -79,6 +79,8 @@ describe("API", () => {
       pollMs: 20,
       signal: new AbortController().signal,
       once: true,
+      catalog,
+      labels: ["mos.node.os.linux", "mos.task.native.linux.amd64"],
     });
     const got = await app.request(`/v1/jobs/${job.id}`);
     const after = await got.json();
@@ -89,6 +91,7 @@ describe("API", () => {
     const result = await app.request(`/v1/jobs/${job.id}/result`);
     expect((await log.json()).text).toContain("log-body");
     expect((await result.json()).text).toContain("result-body");
+    expect((await catalog.workers())[0]?.labels).toContain("mos.task.native.linux.amd64");
   });
 
   it("非零退出会重试，然后失败", async () => {

@@ -20,7 +20,7 @@ export function seatbeltWrap(workspace: string, command: string, args: string[])
 }
 
 export function seatbeltProfile(workspace: string, binaries: string[]): string {
-  const home = realpathOr(homedir());
+  const home = realpathOr(homedir()) ?? homedir();
   const allowRead = new Set<string>();
   for (const binary of binaries) {
     const root = installRoot(binary);

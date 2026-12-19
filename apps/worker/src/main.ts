@@ -47,4 +47,5 @@ await runWorker({
   s3Endpoint: opened.endpoint,
   bucket: opened.cfg.bucket,
   kvUrl: `${opened.cfg.publicUrl}/v1/kv`,
+  labels: opened.cfg.labels,
 });

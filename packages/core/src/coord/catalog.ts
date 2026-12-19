@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
+import { mapLimit } from "../concurrency.js";
 import { HttpError, PreconditionFailed } from "../errors.js";
 import type { ObjectStore } from "../s3/store.js";
 
@@ -54,6 +55,8 @@ export type WorkerBeat = {
   s3dfsMs?: number | null;
   startedAt?: string;
   restarts?: number;
+  /** 工人声明的能力标签；调度队列按同一组标签匹配任务。 */
+  labels?: string[] | null;
 };
 
 export type PublishInput = {
@@ -246,7 +249,7 @@ export class Catalog {
   async beat(
     id: string,
     currentJob: string | null,
-    extra?: Pick<WorkerBeat, "claimFailures" | "s3dfsOk" | "s3dfsMs" | "startedAt" | "restarts">,
+    extra?: Pick<WorkerBeat, "claimFailures" | "s3dfsOk" | "s3dfsMs" | "startedAt" | "restarts" | "labels">,
   ): Promise<WorkerBeat> {
     const safe = id.replace(/[^\w.-]/g, "_").slice(0, 120) || "worker";
     const beat: WorkerBeat = {
@@ -262,21 +265,24 @@ export class Catalog {
       s3dfsMs: extra?.s3dfsMs ?? null,
       startedAt: extra?.startedAt ?? new Date(this.clock()).toISOString(),
       restarts: extra?.restarts ?? 0,
+      labels: extra?.labels ?? null,
     };
     await this.putJson(`workers/${safe}/heartbeat.json`, beat);
     return beat;
   }
 
   async workers(): Promise<(WorkerBeat & { stale: boolean })[]> {
-    const keys = await this.listKeys("workers/");
+    const keys = (await this.listKeys("workers/")).filter((key) => key.endsWith("/heartbeat.json"));
     const now = this.clock();
-    const rows = [];
-    for (const key of keys) {
-      if (!key.endsWith("/heartbeat.json")) continue;
+    const loaded = await mapLimit(keys, 12, async (key) => {
       const loaded = await this.readJson<WorkerBeat>(key);
-      if (!loaded) continue;
-      const seen = Date.parse(loaded.value.seenAt);
-      rows.push({ ...loaded.value, stale: !Number.isFinite(seen) || now - seen > STALE_MS });
+      return loaded ? loaded.value : null;
+    });
+    const rows = [];
+    for (const value of loaded) {
+      if (!value) continue;
+      const seen = Date.parse(value.seenAt);
+      rows.push({ ...value, stale: !Number.isFinite(seen) || now - seen > STALE_MS });
     }
     rows.sort((a, b) => (a.id < b.id ? -1 : 1));
     return rows;

@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { mapLimit } from "../concurrency.js";
 import { jobObjectKey } from "../namespace.js";
 import {
   PRI_MIN_BATCH,
@@ -187,12 +188,8 @@ export class JobStore {
       return true;
     });
     rows.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
-    const records: JobRecord[] = [];
-    for (const row of rows.slice(0, limit)) {
-      const loaded = await this.readJson<JobRecord>(recordKey(row.id));
-      if (loaded) records.push(loaded.value);
-    }
-    return records;
+    const loaded = await mapLimit(rows.slice(0, limit), 12, (row) => this.readJson<JobRecord>(recordKey(row.id)));
+    return loaded.filter((item): item is NonNullable<typeof item> => Boolean(item)).map((item) => item.value);
   }
 
   async claim(workerId: string): Promise<{ job: JobRecord; token: string } | null> {

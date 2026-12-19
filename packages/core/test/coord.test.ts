@@ -181,10 +181,17 @@ describe("协调", () => {
       await jobs.submit(input({ idempotencyKey: `cat-${i}` }));
     }
     let gets = 0;
+    let active = 0;
+    let peak = 0;
     const original = objects.get.bind(objects);
     objects.get = async (bucket, key) => {
+      active += 1;
+      peak = Math.max(peak, active);
       gets += 1;
-      return original(bucket, key);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      const got = await original(bucket, key);
+      active -= 1;
+      return got;
     };
     const counts = await jobs.counts();
     expect(counts.queued).toBe(20);
@@ -193,6 +200,7 @@ describe("协调", () => {
     const page = await jobs.list({ limit: 3 });
     expect(page).toHaveLength(3);
     expect(gets).toBe(4);
+    expect(peak).toBeGreaterThan(1);
     const lease = await jobs.claim("worker-a");
     const after = await jobs.counts();
     expect(after.running).toBe(1);
