@@ -102,3 +102,85 @@ describe("上线配置", () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 });
+
+describe("队列对端热更新", () => {
+  it("加一台后，不归本机的条目连同已领走的租约交给新持有方，后继补上副本", async () => {
+    const a = { id: "qa", url: "http://127.0.0.1:19791" };
+    const b = { id: "qb", url: "http://127.0.0.1:19792" };
+    const solo = new ChordQueue([a], a.id);
+    await solo.listen(19791, "127.0.0.1");
+    const client = new ChordQueue([a], "client");
+    const job = (id: string, kind: "wakeup" | "slice"): QueueItem => ({
+      id,
+      job: { id, visibilityTimeoutSec: 60 } as JobRecord,
+      etag: "e",
+      kind,
+      readyAt: 0,
+    });
+    await client.push(job("rt1", "wakeup"), 0);
+    await client.push(job("rt2", "wakeup"), 0);
+    await client.push(job("ts1", "slice"), 0);
+    const leased = await solo.pop(0);
+    expect(leased).not.toBeNull();
+
+    const both = [a, b];
+    const joined = new ChordQueue(both, b.id);
+    await joined.listen(19792, "127.0.0.1");
+    expect(solo.setPeers(both)).toBe(true);
+    expect(solo.setPeers([b, a])).toBe(false);
+    client.setPeers(both);
+    expect(successor(both, "ule/rt").id).toBe(b.id);
+    expect((await solo.handoff(0)).moved).toBe(3);
+    await joined.handoff(0);
+
+    // 两台时每个策略在持有方和后继上各一份；本机只该留自己持有或做副本的。
+    const depth = await client.depth();
+    expect(depth.unreachable).toEqual([]);
+    expect(depth.depth).toBe(3);
+    expect(depth.leased).toBe(1);
+
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const next = await client.pop(0);
+      if (next) ids.push(next.id);
+    }
+    expect(ids.sort()).toEqual(["rt1", "rt2", "ts1"].filter((id) => id !== leased!.id).sort());
+    // 已领走的那条到租约时间才回来，不会马上被别人领走。
+    expect(await client.pop(30_000)).toBeNull();
+    expect((await client.pop(61_000))?.id).toBe(leased!.id);
+    await solo.close();
+    await joined.close();
+  });
+
+  it("两边对端不一致时请求不会来回转", async () => {
+    const a = { id: "ha", url: "http://127.0.0.1:19793" };
+    const b = { id: "hb", url: "http://127.0.0.1:19794" };
+    // a 只认 b，b 只认 a：各自都以为对方是持有方。
+    const qa = new ChordQueue([b], a.id);
+    const qb = new ChordQueue([a], b.id);
+    await qa.listen(19793, "127.0.0.1");
+    await qb.listen(19794, "127.0.0.1");
+    const client = new ChordQueue([a], "client");
+    await client.push(item("loop1"), 0);
+    expect((await client.pop(0))?.id).toBe("loop1");
+    await qa.close();
+    await qb.close();
+  });
+
+  it("从对端文件读，坏文件保持原样", async () => {
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const { readQueuePeersFile } = await import("../src/queue/chord.js");
+    const dir = mkdtempSync(join(tmpdir(), "peers-"));
+    const file = join(dir, "peers");
+    writeFileSync(file, "a=http://h1:9750/\nb=http://h2:9750\n");
+    expect(readQueuePeersFile(file)).toEqual([
+      { id: "a", url: "http://h1:9750" },
+      { id: "b", url: "http://h2:9750" },
+    ]);
+    writeFileSync(file, "garbage");
+    expect(readQueuePeersFile(file)).toBeNull();
+    expect(readQueuePeersFile(join(dir, "missing"))).toBeNull();
+  });
+});

@@ -104,6 +104,15 @@ export class MemoryRunQueue {
     });
   }
 
+  /** 从别的持有方接过来：已领走的按原租约到期时间放回租约表，其余照常入队。 */
+  adopt(item: QueueItem, held: boolean, now: number): Promise<void> {
+    if (!held) return this.push(item, now);
+    return this.exclusive(() => {
+      this.forget(item.id);
+      this.leased.set(item.id, item);
+    });
+  }
+
   /** 运行队列、尚未到期的等待，以及已经领走但还没确认的任务。 */
   entries(): Promise<Array<QueueItem & { held: boolean }>> {
     return this.exclusive(() => {

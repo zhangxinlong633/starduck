@@ -4,7 +4,7 @@ import { ServerClock } from "./coord/clock.js";
 import { JobStore } from "./coord/store.js";
 import { NodeAuth, NodeSigner, loadPrivateKey, publicKeyFromBase64 } from "./coord/node-auth.js";
 import { CronStore } from "./coord/cron.js";
-import { ChordQueue } from "./queue/chord.js";
+import { ChordQueue, readQueuePeersFile } from "./queue/chord.js";
 import { seedNeoProgram } from "./sample/neo.js";
 import { S3ObjectStore } from "./s3/client.js";
 import { startFixture } from "./s3/fixture.js";
@@ -37,10 +37,14 @@ export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise
   await syncClock(clock, connected.endpoint);
   const { nodeAuth, signer } = openNodeAuth(env, connected.store, cfg.bucket, cfg.workerId, () => clock.now());
   let queue: ChordQueue | undefined;
-  if (cfg.queuePeers.length > 0) {
-    queue = new ChordQueue(cfg.queuePeers, cfg.nodeId, undefined, cfg.token);
+  // 对端文件由部署方跟着成员变化改写；有文件时以文件为准，按 STARDUST_QUEUE_PEERS_POLL_MS 重读。
+  const peers = (cfg.queuePeersFile && readQueuePeersFile(cfg.queuePeersFile)) || cfg.queuePeers;
+  if (cfg.queuePeersFile && peers.length === 0) throw new Error(`队列对端文件 ${cfg.queuePeersFile} 读不到对端`);
+  if (peers.length > 0) {
+    queue = new ChordQueue(peers, cfg.nodeId, undefined, cfg.token);
     queue.auth = { signer, verifier: nodeAuth };
     if (cfg.queueListen) await queue.listen(cfg.queuePort, cfg.queueHost);
+    if (cfg.queuePeersFile) queue.followPeersFile(cfg.queuePeersFile, cfg.queuePeersPollMs, () => clock.now());
   }
   const jobs = new JobStore({
     objects: connected.store,

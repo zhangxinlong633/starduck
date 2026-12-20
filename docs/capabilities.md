@@ -59,6 +59,7 @@ JSON。`STARDUST_TOKEN` 为空时不检查调用方。设了以后，除 `/healt
 | `STARDUST_CALLBACK_ALLOW` | 空 | 回调主机名允许名单，逗号分开。空着时拒绝本机、内网和元数据地址 |
 | `STARDUST_MEMORY_MB` | `0` | 这台 worker 同时跑的任务内存上限。0 是不预订。放不下的任务退回队列 |
 | `STARDUST_QUEUE_HOST` | `0.0.0.0` | 队列口绑定地址。生产模式要写成这台机器的内网地址 |
+| `STARDUST_QUEUE_PEERS_FILE` | 空 | 队列对端文件，写法和 `STARDUST_QUEUE_PEERS` 一样（逗号或换行分隔）。设了就以文件为准，按 `STARDUST_QUEUE_PEERS_POLL_MS`（默认 5000）重读；对端变了就热切换，把不再归本机持有的队列条目（包括已领走的，带原租约到期时间）交给新持有方，给新后继补副本。文件缺失或写坏时保持原样 |
 | `STARDUST_CACHE` | 系统临时目录下的 `stardust-cache` | 程序缓存 |
 | `STARDUST_REQUIRE_S3DFS` | 未设置 | `1` 时连不上就失败 |
 | `STARDUST_SKIP_SEED` | 未设置 | `1` 时不登记示例 `neo` |

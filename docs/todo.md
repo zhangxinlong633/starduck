@@ -43,7 +43,7 @@
 - 192 的索引是单独的 dleveldb。三台索引一起换代码，不要只换一台。
 - `STARDUST_QUEUE_LISTEN=1` 只写在 worker 的 drop-in 里，不写进三台共用的 `stardust.env`。
 - `STARDUST_REQUIRE_S3DFS=1`。密钥只在本机环境文件里。
-- 新机器由人加：s3dfs 块、索引地址、`STARDUST_QUEUE_PEERS`、worker 的 queue drop-in。调度器不会创建或关掉主机。
+- 新机器由部署方加：队列对端可以写在 `STARDUST_QUEUE_PEERS_FILE` 里由部署方跟着成员变化改写，stardust 热切换并交接队列条目；s3dfs 块和索引地址仍由部署方给。调度器不会创建或关掉主机。对端视图不一致时请求最多再转一次，之后就地处理，由交接搬走。
 - 这一版是单站点三副本。跨机房复制是 s3dfs 的事，不在调度器里做。
 
 ## 上线后紧接着

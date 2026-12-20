@@ -21,6 +21,9 @@ export type Config = {
   mcpToken: string;
   nodeId: string;
   queuePeers: { id: string; url: string }[];
+  /** 队列对端文件，有就以它为准并定时重读。 */
+  queuePeersFile: string;
+  queuePeersPollMs: number;
   queueListen: boolean;
   queuePort: number;
   queueHost: string;
@@ -61,6 +64,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     mcpToken: env.STARDUST_MCP_TOKEN || env.STARDUST_TOKEN || "",
     nodeId: env.STARDUST_NODE_ID || hostname(),
     queuePeers: parsePeers(env.STARDUST_QUEUE_PEERS),
+    queuePeersFile: env.STARDUST_QUEUE_PEERS_FILE?.trim() || "",
+    queuePeersPollMs: Math.max(200, num(env.STARDUST_QUEUE_PEERS_POLL_MS, 5000)),
     queueListen: env.STARDUST_QUEUE_LISTEN === "1",
     queuePort: num(env.STARDUST_QUEUE_PORT, 9750),
     queueHost: env.STARDUST_QUEUE_HOST ?? "0.0.0.0",
