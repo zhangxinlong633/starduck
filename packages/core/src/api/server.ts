@@ -3,6 +3,7 @@ import { probeS3dfs } from "../boot.js";
 import { HttpError } from "../errors.js";
 import { Catalog, PROGRAM_RUNTIMES, type ProgramKind, type ProgramRuntime } from "../coord/catalog.js";
 import type { CronStore } from "../coord/cron.js";
+import type { NodeAuth } from "../coord/node-auth.js";
 import type { JobStore } from "../coord/store.js";
 import type { IsolationMode, JobStatus } from "../model.js";
 import { publicJob } from "./public.js";
@@ -21,6 +22,8 @@ export type AppDeps = {
   /** 空字符串表示开发模式，不检查调用方。 */
   token?: string;
   cron?: CronStore;
+  /** 开启节点认证时才有。 */
+  nodeAuth?: NodeAuth;
 };
 
 export type Incoming = {
@@ -106,6 +109,7 @@ async function route(deps: AppDeps, req: Incoming): Promise<HttpResult> {
       note: deps.note,
       publicUrl: deps.publicUrl,
       auth: Boolean(deps.token),
+      nodeAuth: Boolean(deps.nodeAuth),
       fallback: Boolean(deps.fallback),
     });
   }
@@ -176,6 +180,8 @@ async function route(deps: AppDeps, req: Incoming): Promise<HttpResult> {
       return json(200, { id, drain: false });
     }
   }
+  const nodeRoute = path.match(/^\/v1\/nodes\/([^/]+)\/(credential|revoke)$/);
+  if (nodeRoute) return nodeAction(deps, method, decodeURIComponent(nodeRoute[1] ?? ""), nodeRoute[2] ?? "", req.body);
   if (path === "/v1/cron") {
     if (!deps.cron) return json(404, { error: "没有定时任务", code: "NotFound" });
     if (method === "GET") return json(200, { crons: await deps.cron.list() });
@@ -224,6 +230,31 @@ async function route(deps: AppDeps, req: Incoming): Promise<HttpResult> {
     return json(200, { namespace, items: await deps.catalog.listKv(namespace, req.searchParams.get("prefix") ?? "") });
   }
   return json(404, { error: "路径不存在", code: "NotFound" });
+}
+
+async function nodeAction(deps: AppDeps, method: string, id: string, action: string, body: unknown): Promise<HttpResult> {
+  const auth = deps.nodeAuth;
+  if (!auth) return json(409, { error: "节点认证未开启（没配 STARDUST_NODE_CA）", code: "NodeAuthOff" });
+  if (action === "credential" && method === "GET") {
+    const credential = await auth.readCredential(id);
+    return credential ? json(200, { credential }) : json(404, { error: `${id} 没有节点凭证`, code: "NotFound" });
+  }
+  if (action === "credential" && method === "PUT") {
+    const nodeId = (body as { nodeId?: unknown } | null)?.nodeId;
+    if (nodeId !== id) return json(400, { error: "凭证里的编号和路径不一致", code: "BadRequest" });
+    try {
+      return json(200, { credential: await auth.putCredential(body) });
+    } catch (err) {
+      return json(400, { error: err instanceof Error ? err.message : "凭证不对", code: "BadCredential" });
+    }
+  }
+  if (action === "revoke" && method === "POST") {
+    const at = (body as { at?: unknown } | null)?.at;
+    const revokedAt = typeof at === "number" && Number.isFinite(at) ? at : Date.now();
+    await auth.revoke(id, revokedAt);
+    return json(200, { id, revokedAt });
+  }
+  return json(405, { error: "不支持的方法", code: "MethodNotAllowed" });
 }
 
 function authorized(expected: string, req: Incoming): boolean {

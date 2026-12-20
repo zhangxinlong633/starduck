@@ -19,7 +19,9 @@ JSON。`STARDUST_TOKEN` 为空时不检查调用方。设了以后，除 `/healt
 | `GET` | `/v1/jobs` `/v1/jobs/:id` | 列表和详情。可用 `status`、`program` 筛选 |
 | `GET` | `/v1/jobs/:id/log` `result` `attempts` | 日志、结果、每一轮 |
 | `POST` | `/v1/jobs/:id/cancel` `resubmit` | 取消、重提 |
-| `GET` | `/v1/workers` | 心跳 |
+| `GET` | `/v1/workers` | 心跳。开启节点认证时，没通过核对的心跳按离线算，带 `authError` |
+| `GET` `PUT` | `/v1/nodes/:id/credential` | 读、登记节点凭证。只收本集群 CA 签发、没过期、没被吊销的 |
+| `POST` | `/v1/nodes/:id/revoke` | 吊销这台在 `at`（默认现在）及以前签发的凭证 |
 | `GET` | `/v1/data?prefix=data/` | 浏览数据目录 |
 | `GET` `PUT` | `/v1/data/object` | 读、写一个数据对象 |
 | `GET` `PUT` `DELETE` | `/v1/kv/:namespace` | KV |
@@ -45,6 +47,8 @@ JSON。`STARDUST_TOKEN` 为空时不检查调用方。设了以后，除 `/healt
 | `STARDUST_PUBLIC_URL` | `http://127.0.0.1:9741` | 写给子进程的控制台地址 |
 | `STARDUST_TOKEN` | 空 | 调用方令牌。空就是开发模式。`STARDUST_REQUIRE_S3DFS=1` 时必须设置。队列口 `:9750` 和 MCP HTTP 用同一把 |
 | `STARDUST_WORKER_ID` | 主机名和 pid | 租约主人 |
+| `STARDUST_NODE_CA` | 空 | 集群 CA 公钥（base64 的 SPKI DER）。设了就开启节点认证：队列持有方拒绝没有有效凭证的领取，工人清单不认没签名的心跳 |
+| `STARDUST_NODE_KEY_FILE` | 空 | 工人的 Ed25519 私钥（PEM）。开启节点认证时工人必须设置；没有有效凭证时不领取 |
 | `STARDUST_POLL_MS` | `500` | 领取间隔 |
 | `STARDUST_CONCURRENCY` | `1` | 一台 worker 同时跑几个任务，最多 32 |
 | `STARDUST_AUTOSCALE` | 未设置 | `1` 时并发从 1 涨到 `STARDUST_CONCURRENCY` |

@@ -26,6 +26,7 @@ export class RuntimeService implements OnModuleInit {
       fallback: opened.fallback,
       token: opened.cfg.token,
       cron: opened.cron,
+      nodeAuth: opened.nodeAuth,
     };
   }
 }

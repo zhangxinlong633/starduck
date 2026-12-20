@@ -2,6 +2,7 @@ import { loadConfig, type Config } from "./config.js";
 import { Catalog } from "./coord/catalog.js";
 import { ServerClock } from "./coord/clock.js";
 import { JobStore } from "./coord/store.js";
+import { NodeAuth, NodeSigner, loadPrivateKey, publicKeyFromBase64 } from "./coord/node-auth.js";
 import { CronStore } from "./coord/cron.js";
 import { ChordQueue } from "./queue/chord.js";
 import { seedNeoProgram } from "./sample/neo.js";
@@ -17,6 +18,10 @@ export type Connected = {
   clock: ServerClock;
   endpoint: string;
   fallback: boolean;
+  /** 配了 STARDUST_NODE_CA 才有：核对节点凭证。 */
+  nodeAuth?: NodeAuth;
+  /** 配了 STARDUST_NODE_KEY_FILE 才有：给本机的领取和心跳签名。 */
+  signer?: NodeSigner;
 };
 
 export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise<Connected> {
@@ -28,9 +33,13 @@ export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise
     throw new Error("生产模式要设置 STARDUST_QUEUE_HOST 为本机内网地址");
   }
   const connected = await connectStore(cfg, env);
+  const clock = new ServerClock();
+  await syncClock(clock, connected.endpoint);
+  const { nodeAuth, signer } = openNodeAuth(env, connected.store, cfg.bucket, cfg.workerId, () => clock.now());
   let queue: ChordQueue | undefined;
   if (cfg.queuePeers.length > 0) {
     queue = new ChordQueue(cfg.queuePeers, cfg.nodeId, undefined, cfg.token);
+    queue.auth = { signer, verifier: nodeAuth };
     if (cfg.queueListen) await queue.listen(cfg.queuePort, cfg.queueHost);
   }
   const jobs = new JobStore({
@@ -42,11 +51,11 @@ export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise
     labels: cfg.labels,
     callbackAllow: cfg.callbackAllow,
   });
-  const clock = new ServerClock();
-  await syncClock(clock, connected.endpoint);
   const retireSec = Number(env.STARDUST_WORKER_RETIRE_SEC ?? "");
   const catalog = new Catalog(connected.store, cfg.bucket, () => clock.now(), {
     ...(Number.isFinite(retireSec) && retireSec > 0 ? { retireMs: retireSec * 1000 } : {}),
+    auth: nodeAuth,
+    signer,
   });
   const cron = new CronStore(connected.store, cfg.bucket);
   await jobs.open();
@@ -62,7 +71,33 @@ export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise
     clock,
     endpoint: connected.endpoint,
     fallback: connected.fallback || env.STARDUST_EPHEMERAL === "1",
+    nodeAuth,
+    signer,
   };
+}
+
+function openNodeAuth(
+  env: NodeJS.ProcessEnv,
+  store: ObjectStore,
+  bucket: string,
+  workerId: string,
+  now: () => number,
+): { nodeAuth?: NodeAuth; signer?: NodeSigner } {
+  const ca = env.STARDUST_NODE_CA?.trim();
+  const keyFile = env.STARDUST_NODE_KEY_FILE?.trim();
+  if (!ca) {
+    if (keyFile) throw new Error("配了 STARDUST_NODE_KEY_FILE 就要同时配 STARDUST_NODE_CA");
+    return {};
+  }
+  let caKey;
+  try {
+    caKey = publicKeyFromBase64(ca);
+  } catch {
+    throw new Error("STARDUST_NODE_CA 不是合法的公钥（要 base64 的 SPKI DER）");
+  }
+  const nodeAuth = new NodeAuth(store, bucket, caKey, now);
+  if (!keyFile) return { nodeAuth };
+  return { nodeAuth, signer: new NodeSigner(nodeAuth, workerId, loadPrivateKey(keyFile), now) };
 }
 
 export async function seedSample(catalog: Catalog, log: (line: string) => void = console.error): Promise<void> {

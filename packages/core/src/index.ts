@@ -5,6 +5,15 @@ export { openRuntime, seedSample, connectStore, probeS3dfs, syncClock, type Conn
 export { ServerClock } from "./coord/clock.js";
 export { loadConfig, type Config } from "./config.js";
 export { Catalog } from "./coord/catalog.js";
+export {
+  NodeAuth,
+  NodeSigner,
+  issueCredential,
+  publicKeyFromBase64,
+  publicKeyToBase64,
+  type NodeCredential,
+  type NodeProof,
+} from "./coord/node-auth.js";
 export { JobStore } from "./coord/store.js";
 export { HttpError, LeaseLost, PreconditionFailed, WorkerIdConflict } from "./errors.js";
 export { ProcessIsolate } from "./isolate/process.js";

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { PRI_MIN_BATCH, PRI_MAX_BATCH } from "../coord/ule.js";
+import type { NodeAuth, NodeSigner } from "../coord/node-auth.js";
 import type { JobRecord } from "../model.js";
 import type { ObjectStore } from "../s3/store.js";
 import { MemoryRunQueue, policyOf, type QueueItem, type QueueKind, type QueuePolicy } from "./memory.js";
@@ -53,6 +54,8 @@ const POLICIES = ["ule/rt", "ule/ts", "ule/idle"] as const;
 
 export class ChordQueue {
   labels: string[] | null = null;
+  /** 开启节点认证时：signer 给本机的领取签名，verifier 核对别人发来的领取。 */
+  auth: { signer?: NodeSigner; verifier?: NodeAuth } = {};
   private server: ReturnType<typeof createServer> | null = null;
   private listening = false;
 
@@ -90,12 +93,14 @@ export class ChordQueue {
   async pop(now: number): Promise<QueueItem | null> {
     const labels = this.labels;
     for (const policy of POLICIES) {
-      let body: { item?: QueueItem | null } | null = null;
+      let body: { item?: QueueItem | null; denied?: string } | null = null;
+      const auth = this.auth.signer?.proof(popPurpose(policy));
       try {
-        body = (await this.send(policy, "pop", { now, policy, labels })) as { item?: QueueItem | null };
+        body = (await this.send(policy, "pop", { now, policy, labels, auth })) as typeof body;
       } catch {
-        body = await this.popFromReplica(policy, now, labels);
+        body = await this.popFromReplica(policy, now, labels, auth);
       }
+      if (body?.denied) throw new Error(`领取被拒绝：${body.denied}`);
       if (body?.item) return body.item;
     }
     return null;
@@ -269,11 +274,12 @@ export class ChordQueue {
     policy: QueuePolicy,
     now: number,
     labels: string[] | null,
-  ): Promise<{ item?: QueueItem | null } | null> {
+    auth: unknown,
+  ): Promise<{ item?: QueueItem | null; denied?: string } | null> {
     const replica = replicaOf(this.peers, policy);
     if (!replica) return null;
     try {
-      return (await this.post(replica, "pop", { now, policy, labels }, true)) as { item?: QueueItem | null };
+      return (await this.post(replica, "pop", { now, policy, labels, auth }, true)) as { item?: QueueItem | null };
     } catch {
       return null;
     }
@@ -303,12 +309,18 @@ export class ChordQueue {
       labels?: string[] | null;
       id?: string;
       readyAt?: number;
+      auth?: unknown;
     };
     if (op === "push" && body.item) {
       await this.local.push(body.item, body.now ?? body.item.readyAt);
       return { ok: true };
     }
     if (op === "pop") {
+      const verifier = this.auth.verifier;
+      if (verifier) {
+        const checked = await verifier.check(body.auth, popPurpose(body.policy ?? "ule/ts"));
+        if (!checked.ok) return { item: null, denied: checked.reason };
+      }
       const item = await this.local.pop(body.now ?? Date.now(), body.policy, body.labels ?? null);
       return { item };
     }
@@ -376,6 +388,10 @@ export class ChordQueue {
     if (!res.ok) throw new Error(`队列 ${peer.id} ${op} ${res.status}`);
     return res.json();
   }
+}
+
+function popPurpose(policy: QueuePolicy): string {
+  return `pop\n${policy}`;
 }
 
 function queueToken(req: IncomingMessage): string {

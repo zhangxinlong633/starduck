@@ -1,6 +1,10 @@
 import { openRuntime, ProcessIsolate, runWorker, seedSample, WorkerIdConflict } from "@stardust/core";
 
 const opened = await openRuntime();
+if (opened.nodeAuth && !opened.signer) {
+  console.error("开启了节点认证（STARDUST_NODE_CA），工人还要配 STARDUST_NODE_KEY_FILE");
+  process.exit(2);
+}
 if (process.env.STARDUST_SEED === "1") await seedSample(opened.catalog, console.log);
 const isolate = new ProcessIsolate();
 const controller = new AbortController();
@@ -50,6 +54,7 @@ try {
     bucket: opened.cfg.bucket,
     kvUrl: `${opened.cfg.publicUrl}/v1/kv`,
     labels: opened.cfg.labels,
+    signer: opened.signer,
   });
 } catch (err) {
   if (!(err instanceof WorkerIdConflict)) throw err;

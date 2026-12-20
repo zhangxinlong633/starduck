@@ -4,6 +4,7 @@ import { mapLimit } from "../concurrency.js";
 import { HttpError, PreconditionFailed, WorkerIdConflict } from "../errors.js";
 import { normalizeEtag } from "../s3/etag.js";
 import type { ObjectStore } from "../s3/store.js";
+import { beatPurpose, type NodeAuth, type NodeProof, type NodeSigner } from "./node-auth.js";
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -65,6 +66,8 @@ export type WorkerBeat = {
   intervalMs?: number;
   /** 本机比 s3dfs 服务器快多少毫秒。 */
   skewMs?: number;
+  /** 开启节点认证时：节点凭证和对心跳内容的签名。 */
+  auth?: NodeProof;
 };
 
 export type WorkerBeatExtra = Pick<
@@ -102,7 +105,12 @@ const STALE_MS = 30_000;
 const WORKERS_CACHE_MS = 2000;
 const RETIRE_MS = 3_600_000;
 
-export type WorkerRow = WorkerBeat & { stale: boolean; drain: boolean };
+export type WorkerRow = WorkerBeat & {
+  stale: boolean;
+  drain: boolean;
+  /** 开启节点认证后心跳没通过核对的原因；这样的工人按离线算。 */
+  authError?: string;
+};
 export type RetiredWorker = WorkerBeat & { retiredAt: string };
 
 export type CatalogOptions = {
@@ -110,6 +118,10 @@ export type CatalogOptions = {
   workersCacheMs?: number;
   /** 心跳多久没更新就移到 workers-retired/。 */
   retireMs?: number;
+  /** 核对别人的心跳。 */
+  auth?: NodeAuth;
+  /** 给本机心跳签名。 */
+  signer?: NodeSigner;
 };
 
 export class Catalog {
@@ -291,7 +303,7 @@ export class Catalog {
   async claimWorkerId(id: string, me: WorkerClaim, alive: (pid: number) => boolean = pidAlive): Promise<void> {
     const existing = await this.worker(id);
     if (!existing || !existing.instance || existing.instance === me.instance) return;
-    if (this.isStale(existing)) return;
+    if (this.isStale(existing) || (await this.beatAuthError(existing)) !== undefined) return;
     if (existing.hostname === me.hostname && existing.pid !== me.pid && !alive(existing.pid)) return;
     throw new WorkerIdConflict(occupied(id, existing));
   }
@@ -301,7 +313,13 @@ export class Catalog {
     const startedAt = extra?.startedAt ?? new Date(this.clock()).toISOString();
     if (extra?.instance && !extra.takeover) {
       const existing = (await this.readJson<WorkerBeat>(key))?.value;
-      if (existing?.instance && existing.instance !== extra.instance && !this.isStale(existing) && yieldsTo(existing, startedAt, extra.instance)) {
+      if (
+        existing?.instance &&
+        existing.instance !== extra.instance &&
+        !this.isStale(existing) &&
+        yieldsTo(existing, startedAt, extra.instance) &&
+        (await this.beatAuthError(existing)) === undefined
+      ) {
         throw new WorkerIdConflict(occupied(id, existing));
       }
     }
@@ -325,6 +343,8 @@ export class Catalog {
       ...(extra?.intervalMs !== undefined ? { intervalMs: extra.intervalMs } : {}),
       skewMs: extra?.skewMs ?? 0,
     };
+    const proof = this.options.signer?.proof(beatPurpose(beat as unknown as Record<string, unknown>));
+    if (proof) beat.auth = proof;
     await this.putJson(key, beat);
     return beat;
   }
@@ -333,7 +353,7 @@ export class Catalog {
     const cacheMs = this.options.workersCacheMs ?? WORKERS_CACHE_MS;
     const now = this.clock();
     if (this.snapshot && now - this.snapshot.at < cacheMs) {
-      return this.snapshot.rows.map((row) => ({ ...row, stale: this.isStale(row) }));
+      return this.snapshot.rows.map((row) => ({ ...row, stale: row.authError !== undefined || this.isStale(row) }));
     }
     if (!this.scanning) {
       this.scanning = this.scanWorkers().finally(() => {
@@ -379,7 +399,13 @@ export class Catalog {
         await this.retire(item.key, item.beat);
         continue;
       }
-      rows.push({ ...item.beat, stale: this.isStale(item.beat), drain: drained.has(item.beat.id) });
+      const authError = await this.beatAuthError(item.beat);
+      rows.push({
+        ...item.beat,
+        stale: authError !== undefined || this.isStale(item.beat),
+        drain: drained.has(item.beat.id),
+        ...(authError !== undefined ? { authError } : {}),
+      });
     }
     rows.sort((a, b) => (a.id < b.id ? -1 : 1));
     this.snapshot = { at: this.clock(), rows };
@@ -403,6 +429,14 @@ export class Catalog {
       startAfter = page.nextStartAfter;
     }
     return out;
+  }
+
+  /** 每次扫描都重新核对，吊销不必等心跳变化。 */
+  private async beatAuthError(beat: WorkerBeat): Promise<string | undefined> {
+    const auth = this.options.auth;
+    if (!auth || this.isStale(beat)) return undefined;
+    const result = await auth.check(beat.auth, beatPurpose(beat as unknown as Record<string, unknown>), beat.id);
+    return result.ok ? undefined : result.reason;
   }
 
   private isStale(beat: WorkerBeat): boolean {

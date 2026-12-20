@@ -7,6 +7,7 @@ import { LeaseLost, WorkerIdConflict } from "../errors.js";
 import type { Catalog } from "../coord/catalog.js";
 import type { ServerClock } from "../coord/clock.js";
 import type { JobStore } from "../coord/store.js";
+import type { NodeSigner } from "../coord/node-auth.js";
 import type { JobRecord } from "../model.js";
 import type { Isolate } from "../isolate/types.js";
 import { prepareRun } from "./prepare.js";
@@ -40,6 +41,8 @@ export async function runWorker(opts: {
   beatMs?: number;
   clock?: ServerClock;
   instance?: string;
+  /** 开启节点认证时：没有有效凭证就不领取。 */
+  signer?: NodeSigner;
 }): Promise<void> {
   const log = opts.log ?? (() => undefined);
   const limit = Math.max(1, opts.concurrency ?? 1);
@@ -62,8 +65,10 @@ export async function runWorker(opts: {
   if (opts.signal.aborted) stop.abort();
   let conflict: WorkerIdConflict | null = null;
   let takeover = true;
-  const beat = () =>
-    opts.catalog?.beat(opts.workerId, running.values().next().value ?? null, {
+  let refused: string | null = null;
+  const beat = async () => {
+    await opts.signer?.refresh().catch(() => undefined);
+    return opts.catalog?.beat(opts.workerId, running.values().next().value ?? null, {
       claimFailures,
       s3dfsOk,
       s3dfsMs,
@@ -77,6 +82,7 @@ export async function runWorker(opts: {
       skewMs: opts.clock?.skewMs ?? 0,
       takeover,
     });
+  };
   let beating: Promise<void> | null = null;
   const beatNow = (): Promise<void> => {
     if (beating) return beating;
@@ -96,6 +102,7 @@ export async function runWorker(opts: {
       });
     return beating;
   };
+  await opts.signer?.refresh(true).catch(() => undefined);
   if (opts.catalog) {
     await opts.catalog.claimWorkerId(opts.workerId, { instance, hostname: hostname(), pid: process.pid, startedAt });
     await beatNow();
@@ -129,6 +136,22 @@ export async function runWorker(opts: {
       if (running.size >= slots) {
         await waitAny();
         continue;
+      }
+      if (opts.signer) {
+        const auth = await opts.signer.refresh();
+        if (!auth.ok) {
+          if (refused !== auth.reason) log(`不领取：${auth.reason}`);
+          refused = auth.reason;
+          if (opts.once && running.size === 0) return;
+          if (running.size > 0) await waitAny();
+          else await sleep(Math.max(opts.pollMs, 1000), signal);
+          continue;
+        }
+        if (refused) {
+          log("节点凭证有效，开始领取");
+          void beatNow();
+        }
+        refused = null;
       }
       let lease: Awaited<ReturnType<JobStore["claim"]>> | null = null;
       try {
