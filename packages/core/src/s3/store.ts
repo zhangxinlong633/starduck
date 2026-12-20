@@ -13,6 +13,8 @@ export type StoredObject = {
 
 export type ListPage = {
   keys: string[];
+  /** 规范化后的 ETag；存储没给时缺省。 */
+  etags?: Record<string, string>;
   truncated: boolean;
   nextStartAfter?: string;
 };
@@ -80,7 +82,8 @@ export class MemoryObjectStore implements ObjectStore {
     const page = keys.slice(0, maxKeys);
     const truncated = keys.length > maxKeys;
     const next = page[page.length - 1];
-    return { keys: page, truncated, nextStartAfter: truncated ? next : undefined };
+    const etags = Object.fromEntries(page.map((key) => [key, normalizeEtag(this.objects.get(head + key)!.etag)]));
+    return { keys: page, etags, truncated, nextStartAfter: truncated ? next : undefined };
   }
 
   private requireBucket(bucket: string): void {

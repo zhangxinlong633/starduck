@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import { mapLimit } from "../concurrency.js";
 import { HttpError, PreconditionFailed, WorkerIdConflict } from "../errors.js";
+import { normalizeEtag } from "../s3/etag.js";
 import type { ObjectStore } from "../s3/store.js";
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -98,12 +99,29 @@ export type PublishInput = {
 };
 
 const STALE_MS = 30_000;
+const WORKERS_CACHE_MS = 2000;
+const RETIRE_MS = 3_600_000;
+
+export type WorkerRow = WorkerBeat & { stale: boolean; drain: boolean };
+export type RetiredWorker = WorkerBeat & { retiredAt: string };
+
+export type CatalogOptions = {
+  /** 工人清单在进程里缓存多久；并发读取共用一次扫描。 */
+  workersCacheMs?: number;
+  /** 心跳多久没更新就移到 workers-retired/。 */
+  retireMs?: number;
+};
 
 export class Catalog {
+  private beats = new Map<string, { etag: string; beat: WorkerBeat }>();
+  private snapshot: { at: number; rows: WorkerRow[] } | null = null;
+  private scanning: Promise<WorkerRow[]> | null = null;
+
   constructor(
     private objects: ObjectStore,
     private bucket: string,
     private clock: () => number = () => Date.now(),
+    private options: CatalogOptions = {},
   ) {}
 
   async publish(input: PublishInput): Promise<ReleaseManifest> {
@@ -311,19 +329,80 @@ export class Catalog {
     return beat;
   }
 
-  async workers(): Promise<(WorkerBeat & { stale: boolean })[]> {
-    const keys = (await this.listKeys("workers/")).filter((key) => key.endsWith("/heartbeat.json"));
-    const loaded = await mapLimit(keys, 12, async (key) => {
-      const loaded = await this.readJson<WorkerBeat>(key);
-      return loaded ? loaded.value : null;
+  async workers(): Promise<WorkerRow[]> {
+    const cacheMs = this.options.workersCacheMs ?? WORKERS_CACHE_MS;
+    const now = this.clock();
+    if (this.snapshot && now - this.snapshot.at < cacheMs) {
+      return this.snapshot.rows.map((row) => ({ ...row, stale: this.isStale(row) }));
+    }
+    if (!this.scanning) {
+      this.scanning = this.scanWorkers().finally(() => {
+        this.scanning = null;
+      });
+    }
+    return this.scanning;
+  }
+
+  async retiredWorkers(): Promise<RetiredWorker[]> {
+    const keys = await this.listKeys("workers-retired/");
+    const loaded = await mapLimit(keys, 12, async (key) => (await this.readJson<RetiredWorker>(key))?.value ?? null);
+    return loaded.filter((row): row is RetiredWorker => row !== null).sort((a, b) => (a.id < b.id ? -1 : 1));
+  }
+
+  /** 列一次前缀；ETag 没变的心跳用缓存，排空标记看键在不在。 */
+  private async scanWorkers(): Promise<WorkerRow[]> {
+    const listed = await this.listWithEtags("workers/");
+    const drained = new Set<string>();
+    const heartbeats: { key: string; etag: string | undefined }[] = [];
+    for (const [key, etag] of listed) {
+      const match = /^workers\/([^/]+)\/(heartbeat\.json|drain)$/.exec(key);
+      if (!match) continue;
+      if (match[2] === "drain") drained.add(match[1]!);
+      else heartbeats.push({ key, etag });
+    }
+    const loaded = await mapLimit(heartbeats, 12, async ({ key, etag }) => {
+      const cached = this.beats.get(key);
+      if (cached && etag && cached.etag === etag) return { key, beat: cached.beat };
+      const read = await this.readJson<WorkerBeat>(key);
+      if (!read) return null;
+      this.beats.set(key, { etag: normalizeEtag(read.etag), beat: read.value });
+      return { key, beat: read.value };
     });
-    const rows = [];
-    for (const value of loaded) {
-      if (!value) continue;
-      rows.push({ ...value, stale: this.isStale(value) });
+    const live = new Set(heartbeats.map((item) => item.key));
+    for (const key of this.beats.keys()) if (!live.has(key)) this.beats.delete(key);
+    const retireMs = this.options.retireMs ?? RETIRE_MS;
+    const rows: WorkerRow[] = [];
+    for (const item of loaded) {
+      if (!item) continue;
+      const seen = Date.parse(item.beat.seenAt);
+      if (Number.isFinite(seen) && this.clock() - seen > retireMs) {
+        await this.retire(item.key, item.beat);
+        continue;
+      }
+      rows.push({ ...item.beat, stale: this.isStale(item.beat), drain: drained.has(item.beat.id) });
     }
     rows.sort((a, b) => (a.id < b.id ? -1 : 1));
+    this.snapshot = { at: this.clock(), rows };
     return rows;
+  }
+
+  private async retire(key: string, beat: WorkerBeat): Promise<void> {
+    const retired: RetiredWorker = { ...beat, retiredAt: new Date(this.clock()).toISOString() };
+    await this.putJson(`workers-retired/${safeWorkerId(beat.id)}.json`, retired);
+    await this.objects.delete(this.bucket, key);
+    this.beats.delete(key);
+  }
+
+  private async listWithEtags(prefix: string): Promise<[string, string | undefined][]> {
+    const out: [string, string | undefined][] = [];
+    let startAfter: string | undefined;
+    for (;;) {
+      const page = await this.objects.list(this.bucket, prefix, { maxKeys: 1000, startAfter });
+      for (const key of page.keys) out.push([key, page.etags?.[key]]);
+      if (!page.truncated || !page.nextStartAfter || out.length > 20000) break;
+      startAfter = page.nextStartAfter;
+    }
+    return out;
   }
 
   private isStale(beat: WorkerBeat): boolean {

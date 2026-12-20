@@ -50,6 +50,7 @@ describe("列表 XML", () => {
       <NextContinuationToken>jobs/a&amp;b/record.json</NextContinuationToken>
     </ListBucketResult>`;
     expect(parseListObjects(xml)).toEqual({
+      etags: {},
       keys: ["jobs/a&b/record.json"],
       truncated: true,
       next: "jobs/a&b/record.json",

@@ -44,7 +44,10 @@ export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise
   });
   const clock = new ServerClock();
   await syncClock(clock, connected.endpoint);
-  const catalog = new Catalog(connected.store, cfg.bucket, () => clock.now());
+  const retireSec = Number(env.STARDUST_WORKER_RETIRE_SEC ?? "");
+  const catalog = new Catalog(connected.store, cfg.bucket, () => clock.now(), {
+    ...(Number.isFinite(retireSec) && retireSec > 0 ? { retireMs: retireSec * 1000 } : {}),
+  });
   const cron = new CronStore(connected.store, cfg.bucket);
   await jobs.open();
   if (cfg.queueListen) {

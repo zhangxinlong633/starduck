@@ -74,6 +74,7 @@ export class S3ObjectStore implements ObjectStore {
     const parsed = parseListObjects(await res.text());
     return {
       keys: parsed.keys,
+      etags: parsed.etags,
       truncated: parsed.truncated,
       nextStartAfter: parsed.truncated ? parsed.next : undefined,
     };

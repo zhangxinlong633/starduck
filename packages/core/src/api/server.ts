@@ -161,9 +161,8 @@ async function route(deps: AppDeps, req: Incoming): Promise<HttpResult> {
     return json(200, { job: publicJob(found) });
   }
   if (method === "GET" && path === "/v1/workers") {
-    const rows = await deps.catalog.workers();
-    const workers = await Promise.all(rows.map(async (row) => ({ ...row, drain: await deps.jobs.draining(row.id) })));
-    return json(200, { workers });
+    if (req.searchParams.get("retired") === "1") return json(200, { workers: await deps.catalog.retiredWorkers() });
+    return json(200, { workers: await deps.catalog.workers() });
   }
   const workerDrain = path.match(/^\/v1\/workers\/([^/]+)\/drain$/);
   if (workerDrain) {
