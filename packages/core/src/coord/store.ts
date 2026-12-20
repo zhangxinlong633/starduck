@@ -43,6 +43,13 @@ export type JobStoreOptions = {
   callbackAllow?: string[];
 };
 
+const CATALOG_ATTEMPTS = 16;
+
+/** 目录条件写入撞车后随机等一会儿，免得几个写入方同步重试一直撞。 */
+function catalogBackoff(attempt: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(200, 5 * 2 ** attempt)));
+}
+
 const defaultRetryDelay = (attempt: number) => Math.min(30_000, 1000 * 2 ** Math.max(0, attempt - 1));
 
 export class JobStore {
@@ -59,6 +66,9 @@ export class JobStore {
   private ratePerMin: number;
   private workerLabels: string[] | null;
   private callbackAllow: string[];
+  private catalogPending = new Map<string, JobRecord>();
+  private catalogWaiting: Promise<void> | null = null;
+  private catalogRunning: Promise<void> = Promise.resolve();
   constructor(opts: JobStoreOptions) {
     this.objects = opts.objects;
     this.bucket = opts.bucket;
@@ -823,31 +833,50 @@ export class JobStore {
     }
   }
 
-  private async remember(job: JobRecord): Promise<void> {
-    for (let attempt = 0; attempt < 8; attempt += 1) {
+  /** 同进程内的目录更新排队合并：最多一次在写、一批在等，等着的这批一次条件写入。 */
+  private remember(job: JobRecord): Promise<void> {
+    const queued = this.catalogPending.get(job.id);
+    if (!queued || queued.updatedAt <= job.updatedAt) this.catalogPending.set(job.id, job);
+    this.catalogWaiting ??= this.catalogRunning.catch(() => undefined).then(() => {
+      this.catalogWaiting = null;
+      const batch = [...this.catalogPending.values()];
+      this.catalogPending = new Map();
+      this.catalogRunning = this.writeCatalog(batch);
+      return this.catalogRunning;
+    });
+    return this.catalogWaiting;
+  }
+
+  private async writeCatalog(batch: JobRecord[]): Promise<void> {
+    for (let attempt = 0; attempt < CATALOG_ATTEMPTS; attempt += 1) {
       const loaded = await this.readJson<CatalogFile>(CATALOG_KEY);
       if (!loaded || loaded.value.schema !== 1 || !Array.isArray(loaded.value.rows)) {
         await this.rebuildCatalog(loaded?.etag ?? null);
         continue;
       }
-      const fresh = await this.readJson<JobRecord>(recordKey(job.id));
-      const use = fresh?.value ?? job;
-      const prev = loaded.value.rows.find((row) => row.id === use.id);
-      if (prev && prev.updatedAt > use.updatedAt) return;
-      const rows = loaded.value.rows.filter((row) => row.id !== use.id);
-      rows.push(catalogRow(use));
+      const fresh = await mapLimit(batch, 8, async (job) => (await this.readJson<JobRecord>(recordKey(job.id)))?.value ?? job);
+      const byId = new Map(loaded.value.rows.map((row) => [row.id, row]));
+      let changed = false;
+      for (const use of fresh) {
+        const prev = byId.get(use.id);
+        if (prev && prev.updatedAt > use.updatedAt) continue;
+        byId.set(use.id, catalogRow(use));
+        changed = true;
+      }
+      if (!changed) return;
       try {
-        await this.putJson(CATALOG_KEY, { schema: 1, rows } satisfies CatalogFile, { ifMatch: loaded.etag });
+        await this.putJson(CATALOG_KEY, { schema: 1, rows: [...byId.values()] } satisfies CatalogFile, { ifMatch: loaded.etag });
         return;
       } catch (err) {
         if (!(err instanceof PreconditionFailed)) throw err;
+        await catalogBackoff(attempt);
       }
     }
     throw new StorageError("任务目录写不进去", 503);
   }
 
   private async forget(id: string): Promise<void> {
-    for (let attempt = 0; attempt < 8; attempt += 1) {
+    for (let attempt = 0; attempt < CATALOG_ATTEMPTS; attempt += 1) {
       const loaded = await this.readJson<CatalogFile>(CATALOG_KEY);
       if (!loaded || loaded.value.schema !== 1 || !Array.isArray(loaded.value.rows)) return;
       if (!loaded.value.rows.some((row) => row.id === id)) return;
@@ -862,6 +891,7 @@ export class JobStore {
         return;
       } catch (err) {
         if (!(err instanceof PreconditionFailed)) throw err;
+        await catalogBackoff(attempt);
       }
     }
     throw new StorageError("任务目录写不进去", 503);
