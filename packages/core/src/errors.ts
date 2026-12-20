@@ -14,6 +14,14 @@ export class LeaseLost extends Error {
   }
 }
 
+export class WorkerIdConflict extends Error {
+  readonly code = "WorkerIdConflict";
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkerIdConflict";
+  }
+}
+
 export class HttpError extends Error {
   constructor(
     readonly status: number,

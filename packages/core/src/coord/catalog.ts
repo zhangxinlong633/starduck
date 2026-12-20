@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import { mapLimit } from "../concurrency.js";
-import { HttpError, PreconditionFailed } from "../errors.js";
+import { HttpError, PreconditionFailed, WorkerIdConflict } from "../errors.js";
 import type { ObjectStore } from "../s3/store.js";
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -57,7 +57,31 @@ export type WorkerBeat = {
   restarts?: number;
   /** 工人声明的能力标签；调度队列按同一组标签匹配任务。 */
   labels?: string[] | null;
+  /** 每个工人进程启动时随机生成；同一编号出现两个实例即冲突。 */
+  instance?: string;
+  active?: number;
+  slots?: number;
+  intervalMs?: number;
+  /** 本机比 s3dfs 服务器快多少毫秒。 */
+  skewMs?: number;
 };
+
+export type WorkerBeatExtra = Pick<
+  WorkerBeat,
+  | "claimFailures"
+  | "s3dfsOk"
+  | "s3dfsMs"
+  | "startedAt"
+  | "restarts"
+  | "labels"
+  | "instance"
+  | "active"
+  | "slots"
+  | "intervalMs"
+  | "skewMs"
+> & { hostname?: string; pid?: number; takeover?: boolean };
+
+export type WorkerClaim = { instance: string; hostname: string; pid: number; startedAt: string };
 
 export type PublishInput = {
   name: string;
@@ -241,39 +265,54 @@ export class Catalog {
   }
 
   async worker(id: string): Promise<WorkerBeat | null> {
-    const safe = id.replace(/[^\w.-]/g, "_").slice(0, 120) || "worker";
-    const loaded = await this.readJson<WorkerBeat>(`workers/${safe}/heartbeat.json`);
+    const loaded = await this.readJson<WorkerBeat>(workerKey(id));
     return loaded?.value ?? null;
   }
 
-  async beat(
-    id: string,
-    currentJob: string | null,
-    extra?: Pick<WorkerBeat, "claimFailures" | "s3dfsOk" | "s3dfsMs" | "startedAt" | "restarts" | "labels">,
-  ): Promise<WorkerBeat> {
-    const safe = id.replace(/[^\w.-]/g, "_").slice(0, 120) || "worker";
+  /** 启动前确认编号没被另一台在线的工人占着。同一主机上旧进程已退出时可以接手。 */
+  async claimWorkerId(id: string, me: WorkerClaim, alive: (pid: number) => boolean = pidAlive): Promise<void> {
+    const existing = await this.worker(id);
+    if (!existing || !existing.instance || existing.instance === me.instance) return;
+    if (this.isStale(existing)) return;
+    if (existing.hostname === me.hostname && existing.pid !== me.pid && !alive(existing.pid)) return;
+    throw new WorkerIdConflict(occupied(id, existing));
+  }
+
+  async beat(id: string, currentJob: string | null, extra?: WorkerBeatExtra): Promise<WorkerBeat> {
+    const key = workerKey(id);
+    const startedAt = extra?.startedAt ?? new Date(this.clock()).toISOString();
+    if (extra?.instance && !extra.takeover) {
+      const existing = (await this.readJson<WorkerBeat>(key))?.value;
+      if (existing?.instance && existing.instance !== extra.instance && !this.isStale(existing) && yieldsTo(existing, startedAt, extra.instance)) {
+        throw new WorkerIdConflict(occupied(id, existing));
+      }
+    }
     const beat: WorkerBeat = {
       schema: 1,
-      id: safe,
-      hostname: hostname(),
-      pid: process.pid,
+      id: safeWorkerId(id),
+      hostname: extra?.hostname ?? hostname(),
+      pid: extra?.pid ?? process.pid,
       seenAt: new Date(this.clock()).toISOString(),
       currentJob,
       isolation: "process",
       claimFailures: extra?.claimFailures ?? 0,
       s3dfsOk: extra?.s3dfsOk ?? null,
       s3dfsMs: extra?.s3dfsMs ?? null,
-      startedAt: extra?.startedAt ?? new Date(this.clock()).toISOString(),
+      startedAt,
       restarts: extra?.restarts ?? 0,
       labels: extra?.labels ?? null,
+      ...(extra?.instance ? { instance: extra.instance } : {}),
+      ...(extra?.active !== undefined ? { active: extra.active } : {}),
+      ...(extra?.slots !== undefined ? { slots: extra.slots } : {}),
+      ...(extra?.intervalMs !== undefined ? { intervalMs: extra.intervalMs } : {}),
+      skewMs: extra?.skewMs ?? 0,
     };
-    await this.putJson(`workers/${safe}/heartbeat.json`, beat);
+    await this.putJson(key, beat);
     return beat;
   }
 
   async workers(): Promise<(WorkerBeat & { stale: boolean })[]> {
     const keys = (await this.listKeys("workers/")).filter((key) => key.endsWith("/heartbeat.json"));
-    const now = this.clock();
     const loaded = await mapLimit(keys, 12, async (key) => {
       const loaded = await this.readJson<WorkerBeat>(key);
       return loaded ? loaded.value : null;
@@ -281,11 +320,15 @@ export class Catalog {
     const rows = [];
     for (const value of loaded) {
       if (!value) continue;
-      const seen = Date.parse(value.seenAt);
-      rows.push({ ...value, stale: !Number.isFinite(seen) || now - seen > STALE_MS });
+      rows.push({ ...value, stale: this.isStale(value) });
     }
     rows.sort((a, b) => (a.id < b.id ? -1 : 1));
     return rows;
+  }
+
+  private isStale(beat: WorkerBeat): boolean {
+    const seen = Date.parse(beat.seenAt);
+    return !Number.isFinite(seen) || this.clock() - seen > STALE_MS;
   }
 
   private async putJson(key: string, value: unknown, conditions?: { ifNoneMatch?: string }): Promise<void> {
@@ -308,6 +351,34 @@ export class Catalog {
       startAfter = page.nextStartAfter;
     }
     return keys;
+  }
+}
+
+function safeWorkerId(id: string): string {
+  return id.replace(/[^\w.-]/g, "_").slice(0, 120) || "worker";
+}
+
+function workerKey(id: string): string {
+  return `workers/${safeWorkerId(id)}/heartbeat.json`;
+}
+
+/** 两个实例撞编号时，后启动的让出；同时启动时按实例号定。 */
+function yieldsTo(existing: WorkerBeat, startedAt: string, instance: string): boolean {
+  const theirs = existing.startedAt ?? "";
+  if (theirs !== startedAt) return theirs < startedAt;
+  return (existing.instance ?? "") < instance;
+}
+
+function occupied(id: string, existing: WorkerBeat): string {
+  return `工人编号 ${id} 已被 ${existing.hostname} 上的进程 ${existing.pid} 占用（${existing.startedAt ?? "启动时间未知"} 启动）`;
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 

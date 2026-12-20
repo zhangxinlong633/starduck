@@ -1,15 +1,18 @@
-import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { probeS3dfs } from "../boot.js";
 import { postCallback } from "../coord/callback.js";
-import { LeaseLost } from "../errors.js";
+import { LeaseLost, WorkerIdConflict } from "../errors.js";
 import type { Catalog } from "../coord/catalog.js";
+import type { ServerClock } from "../coord/clock.js";
 import type { JobStore } from "../coord/store.js";
 import type { JobRecord } from "../model.js";
 import type { Isolate } from "../isolate/types.js";
 import { prepareRun } from "./prepare.js";
 
 const LOG_LIMIT = 256_000;
+const BEAT_MS = 10_000;
 
 export async function runWorker(opts: {
   jobs: JobStore;
@@ -33,101 +36,157 @@ export async function runWorker(opts: {
   callbackAllow?: string[];
   memoryMb?: number;
   labels?: string[] | null;
+  /** 心跳间隔，和领取分开；槽位全满时照常写。 */
+  beatMs?: number;
+  clock?: ServerClock;
+  instance?: string;
 }): Promise<void> {
   const log = opts.log ?? (() => undefined);
   const limit = Math.max(1, opts.concurrency ?? 1);
   let slots = opts.autoscale ? 1 : limit;
-  let current: string | null = null;
-  let active = 0;
+  const running = new Set<string>();
   let lastSide = 0;
   let claimFailures = 0;
   let s3dfsOk: boolean | null = null;
   let s3dfsMs: number | null = null;
   let lastProbe = 0;
-  const startedAt = opts.startedAt ?? new Date().toISOString();
+  const startedAt = opts.startedAt ?? new Date(opts.clock?.now() ?? Date.now()).toISOString();
   const restarts = opts.restarts ?? 0;
+  const instance = opts.instance ?? randomUUID();
+  const beatMs = Math.max(20, opts.beatMs ?? BEAT_MS);
   let usedMb = 0;
   const pending: Promise<void>[] = [];
-  const beat = (jobId: string | null) =>
-    opts.catalog?.beat(opts.workerId, jobId, {
+  const stop = new AbortController();
+  const onAbort = () => stop.abort();
+  opts.signal.addEventListener("abort", onAbort, { once: true });
+  if (opts.signal.aborted) stop.abort();
+  let conflict: WorkerIdConflict | null = null;
+  let takeover = true;
+  const beat = () =>
+    opts.catalog?.beat(opts.workerId, running.values().next().value ?? null, {
       claimFailures,
       s3dfsOk,
       s3dfsMs,
       startedAt,
       restarts,
       labels: opts.labels,
+      instance,
+      active: running.size,
+      slots,
+      intervalMs: beatMs,
+      skewMs: opts.clock?.skewMs ?? 0,
+      takeover,
     });
-  while (!opts.signal.aborted) {
-    const now = Date.now();
-    if (opts.cron && now - lastSide > 1000) {
-      lastSide = now;
-      await opts.cron.tick(now, opts.jobs).catch(() => undefined);
-      if (opts.retentionSec) await opts.jobs.prune(opts.retentionSec * 1000).catch(() => undefined);
-    }
-    if (opts.s3Endpoint && now - lastProbe > 30_000) {
-      lastProbe = now;
-      const probe = await probeS3dfs(opts.s3Endpoint, 2000);
-      s3dfsOk = probe.ok;
-      s3dfsMs = probe.ms;
-    }
-    if (await opts.jobs.draining(opts.workerId)) {
-      if (active > 0) await Promise.race(pending);
-      else await sleep(opts.pollMs, opts.signal);
-      continue;
-    }
-    if (active >= slots) {
-      await Promise.race(pending);
-      continue;
-    }
-    await beat(current)?.catch((err: unknown) => {
-      log(`心跳失败 ${err instanceof Error ? err.message : ""}`);
-    });
-    let lease: Awaited<ReturnType<JobStore["claim"]>> | null = null;
-    try {
-      lease = await opts.jobs.claim(opts.workerId);
-    } catch (err: unknown) {
-      claimFailures += 1;
-      log(`领取失败 ${err instanceof Error ? err.message : ""}`);
-      if (opts.once) throw err;
-      await sleep(opts.pollMs, opts.signal);
-      continue;
-    }
-    if (!lease) {
-      if (opts.autoscale) slots = Math.max(1, slots - 1);
-      if (opts.once && active === 0) return;
-      if (active > 0) {
-        await Promise.race(pending);
+  let beating: Promise<void> | null = null;
+  const beatNow = (): Promise<void> => {
+    if (beating) return beating;
+    beating = Promise.resolve(beat())
+      .then(() => undefined)
+      .catch((err: unknown) => {
+        if (err instanceof WorkerIdConflict) {
+          conflict = err;
+          log(err.message);
+          stop.abort();
+          return;
+        }
+        log(`心跳失败 ${err instanceof Error ? err.message : ""}`);
+      })
+      .finally(() => {
+        beating = null;
+      });
+    return beating;
+  };
+  if (opts.catalog) {
+    await opts.catalog.claimWorkerId(opts.workerId, { instance, hostname: hostname(), pid: process.pid, startedAt });
+    await beatNow();
+    takeover = false;
+  }
+  const timer = opts.catalog ? setInterval(() => void beatNow(), beatMs) : null;
+  timer?.unref();
+  const signal = stop.signal;
+  const waitAny = () => Promise.race([...pending, aborted(signal)]);
+  try {
+    while (!signal.aborted) {
+      const now = Date.now();
+      if (opts.cron && now - lastSide > 1000) {
+        lastSide = now;
+        await opts.cron.tick(now, opts.jobs).catch(() => undefined);
+        if (opts.retentionSec) await opts.jobs.prune(opts.retentionSec * 1000).catch(() => undefined);
+      }
+      if (opts.s3Endpoint && now - lastProbe > 30_000) {
+        lastProbe = now;
+        const clock = opts.clock;
+        const probe = await probeS3dfs(opts.s3Endpoint, 2000, clock ? () => clock.localNow() : undefined);
+        s3dfsOk = probe.ok;
+        s3dfsMs = probe.ms;
+        opts.clock?.observe(probe.serverDate, probe.sentAt, probe.receivedAt);
+      }
+      if (await opts.jobs.draining(opts.workerId)) {
+        if (running.size > 0) await waitAny();
+        else await sleep(opts.pollMs, signal);
         continue;
       }
-      await sleep(opts.pollMs, opts.signal);
-      continue;
+      if (running.size >= slots) {
+        await waitAny();
+        continue;
+      }
+      let lease: Awaited<ReturnType<JobStore["claim"]>> | null = null;
+      try {
+        lease = await opts.jobs.claim(opts.workerId);
+      } catch (err: unknown) {
+        claimFailures += 1;
+        log(`领取失败 ${err instanceof Error ? err.message : ""}`);
+        if (opts.once) throw err;
+        await sleep(opts.pollMs, signal);
+        continue;
+      }
+      if (!lease) {
+        if (opts.autoscale) slots = Math.max(1, slots - 1);
+        if (opts.once && running.size === 0) return;
+        if (running.size > 0) {
+          await waitAny();
+          continue;
+        }
+        await sleep(opts.pollMs, signal);
+        continue;
+      }
+      const needMb = lease.job.memoryMaxMb ?? 0;
+      if (opts.memoryMb && needMb > 0 && usedMb + needMb > opts.memoryMb) {
+        await opts.jobs.postpone(lease.job.id, lease.token, 2000);
+        await sleep(opts.pollMs, signal);
+        continue;
+      }
+      if (needMb > 0) usedMb += needMb;
+      if (opts.autoscale) slots = Math.min(limit, slots + 1);
+      const jobId = lease.job.id;
+      running.add(jobId);
+      log(`领取 ${jobId} attempt=${lease.job.attempt} isolation=${opts.isolate.name}`);
+      void beatNow();
+      const task = executeOne(opts, lease.job, lease.token).finally(() => {
+        if (needMb > 0) usedMb -= needMb;
+        running.delete(jobId);
+        const index = pending.indexOf(task);
+        if (index >= 0) pending.splice(index, 1);
+      });
+      pending.push(task);
+      if (opts.once) {
+        await task;
+        return;
+      }
     }
-    const needMb = lease.job.memoryMaxMb ?? 0;
-    if (opts.memoryMb && needMb > 0 && usedMb + needMb > opts.memoryMb) {
-      await opts.jobs.postpone(lease.job.id, lease.token, 2000);
-      await sleep(opts.pollMs, opts.signal);
-      continue;
-    }
-    if (needMb > 0) usedMb += needMb;
-    if (opts.autoscale) slots = Math.min(limit, slots + 1);
-    current = lease.job.id;
-    log(`领取 ${lease.job.id} attempt=${lease.job.attempt} isolation=${opts.isolate.name}`);
-    await beat(current)?.catch(() => undefined);
-    active += 1;
-    const task = executeOne(opts, lease.job, lease.token).finally(() => {
-      if (needMb > 0) usedMb -= needMb;
-      active -= 1;
-      const index = pending.indexOf(task);
-      if (index >= 0) pending.splice(index, 1);
-      if (current === lease.job.id) current = null;
-    });
-    pending.push(task);
-    if (opts.once) {
-      await task;
-      return;
-    }
+    await Promise.all(pending);
+  } finally {
+    if (timer) clearInterval(timer);
+    opts.signal.removeEventListener("abort", onAbort);
+    await beating;
   }
-  await Promise.all(pending);
+  const found = conflict as WorkerIdConflict | null;
+  if (found) throw found;
+}
+
+function aborted(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
 }
 
 async function executeOne(

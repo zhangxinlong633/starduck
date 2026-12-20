@@ -1,5 +1,6 @@
 import { loadConfig, type Config } from "./config.js";
 import { Catalog } from "./coord/catalog.js";
+import { ServerClock } from "./coord/clock.js";
 import { JobStore } from "./coord/store.js";
 import { CronStore } from "./coord/cron.js";
 import { ChordQueue } from "./queue/chord.js";
@@ -13,6 +14,7 @@ export type Connected = {
   jobs: JobStore;
   catalog: Catalog;
   cron: CronStore;
+  clock: ServerClock;
   endpoint: string;
   fallback: boolean;
 };
@@ -40,7 +42,9 @@ export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise
     labels: cfg.labels,
     callbackAllow: cfg.callbackAllow,
   });
-  const catalog = new Catalog(connected.store, cfg.bucket);
+  const clock = new ServerClock();
+  await syncClock(clock, connected.endpoint);
+  const catalog = new Catalog(connected.store, cfg.bucket, () => clock.now());
   const cron = new CronStore(connected.store, cfg.bucket);
   await jobs.open();
   if (cfg.queueListen) {
@@ -52,6 +56,7 @@ export async function openRuntime(env: NodeJS.ProcessEnv = process.env): Promise
     jobs,
     catalog,
     cron,
+    clock,
     endpoint: connected.endpoint,
     fallback: connected.fallback || env.STARDUST_EPHEMERAL === "1",
   };
@@ -84,15 +89,26 @@ export async function connectStore(cfg: Config, env: NodeJS.ProcessEnv = process
   return { store: client(fixture.url), endpoint: fixture.url, fallback: true };
 }
 
-export type S3Probe = { ok: boolean; ms: number; indexOk: boolean | null };
+export type S3Probe = {
+  ok: boolean;
+  ms: number;
+  indexOk: boolean | null;
+  /** 服务器返回的 Date 头，用来对时。 */
+  serverDate: string | null;
+  sentAt: number;
+  receivedAt: number;
+};
 
 /** 健康检查可能要拼很大的丢失列表。进程有响应就算连上；只有 indexOk 明确为 false 才算索引不可用。 */
-export async function probeS3dfs(endpoint: string, timeoutMs = 8000): Promise<S3Probe> {
+export async function probeS3dfs(endpoint: string, timeoutMs = 8000, local: () => number = () => Date.now()): Promise<S3Probe> {
   const started = Date.now();
+  const sentAt = local();
   try {
     const res = await fetch(`${endpoint.replace(/\/$/, "")}/_s3dfs/health`, { signal: AbortSignal.timeout(timeoutMs) });
+    const receivedAt = local();
     const ms = Date.now() - started;
-    if (res.status !== 503) return { ok: true, ms, indexOk: null };
+    const serverDate = res.headers.get("date");
+    if (res.status !== 503) return { ok: true, ms, indexOk: null, serverDate, sentAt, receivedAt };
     let indexOk: boolean | null = null;
     try {
       const body = (await res.json()) as { indexOk?: boolean };
@@ -101,10 +117,22 @@ export async function probeS3dfs(endpoint: string, timeoutMs = 8000): Promise<S3
     } catch {
       indexOk = null;
     }
-    return { ok: indexOk !== false, ms, indexOk };
+    return { ok: indexOk !== false, ms, indexOk, serverDate, sentAt, receivedAt };
   } catch {
-    return { ok: false, ms: Date.now() - started, indexOk: null };
+    return { ok: false, ms: Date.now() - started, indexOk: null, serverDate: null, sentAt, receivedAt: local() };
   }
+}
+
+/** 进程里共用一只对过时的时钟，每 30 秒按 s3dfs 的 Date 头重对一次。 */
+export async function syncClock(clock: ServerClock, endpoint: string, everyMs = 30_000): Promise<() => void> {
+  const once = async () => {
+    const probe = await probeS3dfs(endpoint, 2000, () => clock.localNow());
+    clock.observe(probe.serverDate, probe.sentAt, probe.receivedAt);
+  };
+  await once();
+  const timer = setInterval(() => void once().catch(() => undefined), everyMs);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 async function reachable(endpoint: string): Promise<boolean> {

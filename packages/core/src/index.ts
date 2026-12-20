@@ -1,11 +1,12 @@
 export { handleRequest, createApp, type AppDeps, type Incoming, type HttpResult } from "./api/server.js";
 export { publicJob, redactConfigText } from "./api/public.js";
 export { parseSubmit } from "./api/validate.js";
-export { openRuntime, seedSample, connectStore, probeS3dfs, type Connected, type S3Probe } from "./boot.js";
+export { openRuntime, seedSample, connectStore, probeS3dfs, syncClock, type Connected, type S3Probe } from "./boot.js";
+export { ServerClock } from "./coord/clock.js";
 export { loadConfig, type Config } from "./config.js";
 export { Catalog } from "./coord/catalog.js";
 export { JobStore } from "./coord/store.js";
-export { HttpError, LeaseLost, PreconditionFailed } from "./errors.js";
+export { HttpError, LeaseLost, PreconditionFailed, WorkerIdConflict } from "./errors.js";
 export { ProcessIsolate } from "./isolate/process.js";
 export { createStardustMcpServer } from "./mcp/server.js";
 export { startMcpHttp } from "./mcp/http.js";
