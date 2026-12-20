@@ -126,6 +126,41 @@ describe("领取要凭证", () => {
   });
 });
 
+describe("标签和凭证绑定", () => {
+  it("声明了凭证外的标签也领不到，改凭证里的标签会让签名失效", async () => {
+    const { auth, ca } = await cluster();
+    const node = keys();
+    const credential = issueCredential(ca.privateKey, {
+      nodeId: "n1",
+      publicKey: publicKeyToBase64(node.publicKey),
+      issuedAt: Date.now(),
+      expiresAt: Date.now() + DAY,
+      labels: ["cap.small"],
+    });
+    await auth.putCredential(credential);
+    expect(await auth.checkCredential({ ...credential, labels: ["cap.small", "cap.big"] })).toMatchObject({ ok: false });
+
+    const peers = [{ id: "q", url: "http://127.0.0.1:19792" }];
+    const owner = new ChordQueue(peers, "q");
+    owner.auth = { verifier: auth };
+    await owner.listen(19792, "127.0.0.1");
+    try {
+      const submitter = new ChordQueue(peers, "api");
+      await submitter.push({ ...item("job_big"), label: "cap.big" }, 0);
+      await submitter.push({ ...item("job_small"), label: "cap.small" }, 0);
+      const signer = new NodeSigner(auth, "n1", node.privateKey);
+      await signer.refresh(true);
+      const worker = new ChordQueue(peers, "n1");
+      worker.auth = { signer };
+      worker.labels = ["cap.big", "cap.small"];
+      expect((await worker.pop(0))?.id).toBe("job_small");
+      expect(await worker.pop(0)).toBeNull();
+    } finally {
+      await owner.close();
+    }
+  });
+});
+
 describe("心跳要凭证", () => {
   it("签名的心跳在线；没签名的、拿 A 的凭证写 B 的心跳都按离线算，并写明原因", async () => {
     const { objects, auth, approve } = await cluster();

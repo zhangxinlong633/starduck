@@ -19,6 +19,8 @@ export type NodeCredential = {
   publicKey: string;
   issuedAt: number;
   expiresAt: number;
+  /** 允许这台用来领取的标签；不写表示不限。队列持有方会剔掉不在这里的标签。 */
+  labels?: string[];
   /** CA 对 credentialMessage 的签名，base64。 */
   sig: string;
 };
@@ -30,7 +32,7 @@ export type NodeProof = {
   sig: string;
 };
 
-export type AuthResult = { ok: true; nodeId: string } | { ok: false; reason: string };
+export type AuthResult = { ok: true; nodeId: string; credential: NodeCredential } | { ok: false; reason: string };
 
 type Revoked = { schema: 1; revoked: Record<string, number> };
 
@@ -41,8 +43,17 @@ const PENDING_REFRESH_MS = 5000;
 /** 请求签名允许的时间差：工人和队列持有方都按 s3dfs 服务器时间算。 */
 const MAX_PROOF_AGE_MS = 120_000;
 
-export function credentialMessage(c: Pick<NodeCredential, "nodeId" | "publicKey" | "issuedAt" | "expiresAt">): Buffer {
-  return Buffer.from(`stardust-node-credential\n${c.nodeId}\n${c.publicKey}\n${c.issuedAt}\n${c.expiresAt}`);
+export function credentialMessage(
+  c: Pick<NodeCredential, "nodeId" | "publicKey" | "issuedAt" | "expiresAt" | "labels">,
+): Buffer {
+  const base = `stardust-node-credential\n${c.nodeId}\n${c.publicKey}\n${c.issuedAt}\n${c.expiresAt}`;
+  return Buffer.from(c.labels ? `${base}\nlabels:${c.labels.join(",")}` : base);
+}
+
+/** 按凭证剔掉不允许的标签；凭证不限标签时原样返回。 */
+export function allowedLabels(credential: NodeCredential, labels: string[] | null): string[] | null {
+  if (!credential.labels) return labels;
+  return (labels ?? []).filter((label) => credential.labels!.includes(label));
 }
 
 export function proofMessage(purpose: string, at: number): Buffer {
@@ -60,7 +71,7 @@ export function publicKeyToBase64(key: KeyObject): string {
 /** CA 签发凭证。Mos 侧调用；stardust 只验证。 */
 export function issueCredential(
   caPrivateKey: KeyObject,
-  input: { nodeId: string; publicKey: string; issuedAt: number; expiresAt: number },
+  input: { nodeId: string; publicKey: string; issuedAt: number; expiresAt: number; labels?: string[] },
 ): NodeCredential {
   return { schema: 1, ...input, sig: sign(null, credentialMessage(input), caPrivateKey).toString("base64") };
 }
@@ -99,7 +110,8 @@ function isCredential(value: unknown): value is NodeCredential {
     typeof c.publicKey === "string" &&
     typeof c.sig === "string" &&
     Number.isFinite(c.issuedAt) &&
-    Number.isFinite(c.expiresAt)
+    Number.isFinite(c.expiresAt) &&
+    (c.labels === undefined || (Array.isArray(c.labels) && c.labels.every((label) => typeof label === "string")))
   );
 }
 
@@ -127,7 +139,7 @@ export class NodeAuth {
     if (value.expiresAt <= now) return { ok: false, reason: `${value.nodeId} 的凭证已过期` };
     const revokedAt = (await this.revokedMap()).get(value.nodeId);
     if (revokedAt !== undefined && value.issuedAt <= revokedAt) return { ok: false, reason: `${value.nodeId} 已被吊销` };
-    return { ok: true, nodeId: value.nodeId };
+    return { ok: true, nodeId: value.nodeId, credential: value };
   }
 
   /** 凭证有效，且这次请求确实由凭证里的公钥对应的私钥签名、时间新鲜。 */

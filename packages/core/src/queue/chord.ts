@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { PRI_MIN_BATCH, PRI_MAX_BATCH } from "../coord/ule.js";
-import type { NodeAuth, NodeSigner } from "../coord/node-auth.js";
+import { allowedLabels, type NodeAuth, type NodeSigner } from "../coord/node-auth.js";
 import type { JobRecord } from "../model.js";
 import type { ObjectStore } from "../s3/store.js";
 import { MemoryRunQueue, policyOf, type QueueItem, type QueueKind, type QueuePolicy } from "./memory.js";
@@ -320,6 +320,7 @@ export class ChordQueue {
       if (verifier) {
         const checked = await verifier.check(body.auth, popPurpose(body.policy ?? "ule/ts"));
         if (!checked.ok) return { item: null, denied: checked.reason };
+        body.labels = allowedLabels(checked.credential, body.labels ?? null);
       }
       const item = await this.local.pop(body.now ?? Date.now(), body.policy, body.labels ?? null);
       return { item };

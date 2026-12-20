@@ -20,7 +20,7 @@ JSON。`STARDUST_TOKEN` 为空时不检查调用方。设了以后，除 `/healt
 | `GET` | `/v1/jobs/:id/log` `result` `attempts` | 日志、结果、每一轮 |
 | `POST` | `/v1/jobs/:id/cancel` `resubmit` | 取消、重提 |
 | `GET` | `/v1/workers` | 心跳。开启节点认证时，没通过核对的心跳按离线算，带 `authError` |
-| `GET` `PUT` | `/v1/nodes/:id/credential` | 读、登记节点凭证。只收本集群 CA 签发、没过期、没被吊销的 |
+| `GET` `PUT` | `/v1/nodes/:id/credential` | 读、登记节点凭证。只收本集群 CA 签发、没过期、没被吊销的。凭证带 `labels` 时，这台领取只能用其中的标签 |
 | `POST` | `/v1/nodes/:id/revoke` | 吊销这台在 `at`（默认现在）及以前签发的凭证 |
 | `GET` | `/v1/data?prefix=data/` | 浏览数据目录 |
 | `GET` `PUT` | `/v1/data/object` | 读、写一个数据对象 |

@@ -8,6 +8,7 @@ export { Catalog } from "./coord/catalog.js";
 export {
   NodeAuth,
   NodeSigner,
+  allowedLabels,
   issueCredential,
   publicKeyFromBase64,
   publicKeyToBase64,
