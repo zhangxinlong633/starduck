@@ -1,3 +1,4 @@
+import { tlsFetch } from "../tls.js";
 import { PreconditionFailed, StorageError } from "../errors.js";
 import { authorizationHeader, sha256Hex } from "./sigv4.js";
 import type { ListPage, ObjectStore, PutConditions } from "./store.js";
@@ -28,7 +29,7 @@ export class S3ObjectStore implements ObjectStore {
     this.accessKey = opts.accessKey ?? "";
     this.secretKey = opts.secretKey ?? "";
     this.region = opts.region ?? "us-east-1";
-    this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.fetchImpl = opts.fetchImpl ?? (tlsFetch as typeof fetch);
   }
 
   async ensureBucket(bucket: string): Promise<void> {

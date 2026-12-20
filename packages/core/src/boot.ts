@@ -5,6 +5,7 @@ import { JobStore } from "./coord/store.js";
 import { NodeAuth, NodeSigner, loadPrivateKey, publicKeyFromBase64 } from "./coord/node-auth.js";
 import { CronStore } from "./coord/cron.js";
 import { ChordQueue, readQueuePeersFile } from "./queue/chord.js";
+import { tlsFetch } from "./tls.js";
 import { seedNeoProgram } from "./sample/neo.js";
 import { S3ObjectStore } from "./s3/client.js";
 import { startFixture } from "./s3/fixture.js";
@@ -146,7 +147,7 @@ export async function probeS3dfs(endpoint: string, timeoutMs = 8000, local: () =
   const started = Date.now();
   const sentAt = local();
   try {
-    const res = await fetch(`${endpoint.replace(/\/$/, "")}/_s3dfs/health`, { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await tlsFetch(`${endpoint.replace(/\/$/, "")}/_s3dfs/health`, { signal: AbortSignal.timeout(timeoutMs) });
     const receivedAt = local();
     const ms = Date.now() - started;
     const serverDate = res.headers.get("date");

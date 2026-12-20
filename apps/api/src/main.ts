@@ -2,11 +2,17 @@ import "reflect-metadata";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { NestFactory } from "@nestjs/core";
 import type { NestExpressApplication } from "@nestjs/platform-express";
-import { handleRequest } from "@stardust/core";
+import { handleRequest, stardustTls, tlsServerOptions } from "@stardust/core";
 import { AppModule } from "./app.module.js";
 import { RuntimeService } from "./runtime.service.js";
 
-const app = await NestFactory.create<NestExpressApplication>(AppModule, { logger: ["error", "warn"], bodyParser: false });
+// 开了 STARDUST_TLS_*：API 口只收持本集群 CA 所签证书的连接。
+const tls = stardustTls();
+const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+  logger: ["error", "warn"],
+  bodyParser: false,
+  ...(tls ? { httpsOptions: tlsServerOptions(tls) } : {}),
+});
 app.enableShutdownHooks();
 const runtime = app.get(RuntimeService);
 app.use(express.json({ limit: "20mb" }));

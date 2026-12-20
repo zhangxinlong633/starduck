@@ -60,6 +60,7 @@ JSON。`STARDUST_TOKEN` 为空时不检查调用方。设了以后，除 `/healt
 | `STARDUST_MEMORY_MB` | `0` | 这台 worker 同时跑的任务内存上限。0 是不预订。放不下的任务退回队列 |
 | `STARDUST_QUEUE_HOST` | `0.0.0.0` | 队列口绑定地址。生产模式要写成这台机器的内网地址 |
 | `STARDUST_QUEUE_PEERS_FILE` | 空 | 队列对端文件，写法和 `STARDUST_QUEUE_PEERS` 一样（逗号或换行分隔）。设了就以文件为准，按 `STARDUST_QUEUE_PEERS_POLL_MS`（默认 5000）重读；对端变了就热切换，把不再归本机持有的队列条目（包括已领走的，带原租约到期时间）交给新持有方，给新后继补副本。文件缺失或写坏时保持原样 |
+| `STARDUST_TLS_CERT` / `STARDUST_TLS_KEY` / `STARDUST_TLS_CA` | 未设置 | 三个 PEM 文件路径，要一起配。配了以后 API 口和队列口换成 HTTPS，只收持 `STARDUST_TLS_CA` 所签证书的连接；访问 s3dfs 和别的队列节点时，`https://` 地址带上本机证书。`S3DFS_API_URL` 和队列对端要写成 `https://`。stardust 只读文件，不签证、不轮换，换证书要重启 |
 | `STARDUST_CACHE` | 系统临时目录下的 `stardust-cache` | 程序缓存 |
 | `STARDUST_REQUIRE_S3DFS` | 未设置 | `1` 时连不上就失败 |
 | `STARDUST_SKIP_SEED` | 未设置 | `1` 时不登记示例 `neo` |

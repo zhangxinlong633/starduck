@@ -24,3 +24,4 @@ export { seedNeoProgram } from "./sample/neo.js";
 export { startFixture } from "./s3/fixture.js";
 export { MemoryObjectStore } from "./s3/store.js";
 export { runWorker } from "./worker/loop.js";
+export { stardustTls, tlsFetch, tlsServerOptions, type TlsMaterial } from "./tls.js";

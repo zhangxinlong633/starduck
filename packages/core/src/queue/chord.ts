@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer as createTlsServer } from "node:https";
+import { stardustTls, tlsFetch, tlsServerOptions } from "../tls.js";
 import { PRI_MIN_BATCH, PRI_MAX_BATCH } from "../coord/ule.js";
 import { allowedLabels, type NodeAuth, type NodeSigner } from "../coord/node-auth.js";
 import type { JobRecord } from "../model.js";
@@ -178,9 +180,11 @@ export class ChordQueue {
 
   async listen(port: number, host = "0.0.0.0"): Promise<void> {
     if (this.server) return;
-    const server = createServer((req, res) => {
+    const tls = stardustTls();
+    const onRequest = (req: IncomingMessage, res: ServerResponse) => {
       void this.handle(req, res);
-    });
+    };
+    const server = tls ? createTlsServer(tlsServerOptions(tls), onRequest) : createServer(onRequest);
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(port, host, () => resolve());
@@ -497,7 +501,7 @@ export class ChordQueue {
   }
 
   private async post(peer: QueuePeer, op: string, payload: unknown, copy = false, hops = 1): Promise<unknown> {
-    const res = await fetch(`${peer.url}/queue/${op}`, {
+    const res = await tlsFetch(`${peer.url}/queue/${op}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
